@@ -744,6 +744,18 @@ fi
 # and set -e would take the whole bump down with it.
 NO_MENTIONS_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 "${NO_MENTIONS_DIR}/no-mentions" <"${BODY_FILE}" >"${BODY_FILE}.sanitized"
+# set -e covers a non-zero exit but not a zero exit with nothing useful written:
+# a truncated or empty stdout would replace a good body, and the PR would open
+# green carrying nothing. The tool asserts its own line count; this is the same
+# assertion from the outside, where a Python bug cannot skip it.
+if [ ! -s "${BODY_FILE}.sanitized" ]; then
+  echo "no-mentions produced no output; refusing to replace ${BODY_FILE}" >&2
+  exit 1
+fi
+if [ "$(wc -l <"${BODY_FILE}.sanitized")" -ne "$(wc -l <"${BODY_FILE}")" ]; then
+  echo "no-mentions changed the line count of ${BODY_FILE}; refusing the body" >&2
+  exit 1
+fi
 mv "${BODY_FILE}.sanitized" "${BODY_FILE}"
 
 echo "PR body written to ${BODY_FILE}"

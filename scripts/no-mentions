@@ -16,9 +16,22 @@ notifies nobody. Backslash-escaping (``\@someone``) does NOT work on GitHub
 
 What is left alone, on purpose:
   * text inside a fenced block, an indented block, or a code span -- rewriting it
-    would show literal backticks, and GitHub cannot make a mention out of it;
+    would show literal backticks, and GitHub cannot make a mention out of it.
+    "Indented block" means indented to *content column + 4*, and the content
+    column of ``- foo`` is 2, not 0: four spaces under a bullet is a paragraph
+    continuation, so a handle there is a live mention and has to be scrubbed.
+    Getting this wrong is what let ``@claudejaune`` through in review;
   * ``@`` glued to a preceding word character (``dev@example.com``,
     ``image:0.18.21@sha256:...``) -- GitHub needs a boundary before the ``@``.
+
+Two block boundaries are conditional because a wrong split hides an open code
+span and puts a handle back in prose, which is the failure this script cannot
+afford:
+
+  * a line starting with ``|`` splits only when it is a real GFM table row, i.e.
+    a ``|---|`` delimiter row follows it or the line above already was one.
+    Otherwise it is a lazy paragraph continuation and shares the block above;
+  * an indented line counts as code only at the enclosing list item's threshold.
 
 Why backticks alone are not enough
 ----------------------------------
@@ -79,14 +92,40 @@ BLOCK_START = re.compile(
     r"|[-*+][ \t]"  # bullet list item
     r"|\d{1,9}[.)][ \t]"  # ordered list item
     r"|(?:-{3,}|={3,}|\*{3,}|_{3,})[ \t]*$"  # thematic break / setext underline
-    r"|\|"  # table row: GitHub parses each cell as its own inline context
     r"|</?[A-Za-z][^>]*>[ \t]*$"  # HTML block line (<details>, </details>, ...)
     r")"
 )
-# Four or more leading spaces. Only counted as code after a blank line or after
-# another such line: indented code cannot interrupt a paragraph, so anything
-# else stays prose (and prose is where wrapping is both needed and safe).
-INDENTED = re.compile(r"^ {4,}\S")
+# A list item marker, so its content column can be derived. `` {0,}`` is the
+# indent; the marker must be followed by whitespace (or nothing) so that a
+# thematic break like ``---`` is not read as an empty bullet.
+LIST_ITEM = re.compile(r"( *)(?:([-*+])|(\d{1,9}[.)]))([ \t]+|$)")
+# A line that could be a table row. Whether it *is* one depends on the delimiter
+# row, so this only narrows the candidates.
+PIPE_LINE = re.compile(r"^ {0,3}\|")
+TABLE_CELL = re.compile(r":?-+:?")
+
+
+def list_content_column(line):
+    """CommonMark's content column if ``line`` opens a list item, else ``None``.
+
+    ``- foo`` has content column 2, not 0, and indented code needs content column
+    + 4 -- so four spaces under a bullet is still prose. Reading every four-space
+    line as code is how a handle under a bullet escaped unscrubbed.
+    """
+    match = LIST_ITEM.match(line)
+    if match is None:
+        return None
+    indent, bullet, ordered, spaces = match.groups()
+    marker = bullet or ordered
+    if marker is None or not spaces:
+        return None
+    end = len(indent) + len(marker)
+    if len(spaces) > 4:
+        return end + 1  # more than four spaces after the marker is content
+    column = end
+    for char in spaces:
+        column += 1 if char != "\t" else 4 - column % 4
+    return column
 
 
 def classify(text):
@@ -94,7 +133,17 @@ def classify(text):
     kinds = []
     fence = None
     previous = "blank"
+    items = []  # content columns of the open list items, innermost last
     for line in text.split("\n"):
+        indent = len(line) - len(line.lstrip(" "))
+        if fence is None and not BLANK.match(line):
+            while items and indent < items[-1]:
+                items.pop()
+            column = list_content_column(line)
+            if column is not None and column > (items[-1] if items else 0):
+                items.append(column)
+        # A blank line does not end a list item, so the stack survives them.
+        code_from = 4 + (items[-1] if items else 0)
         marker = FENCE.match(line)
         if fence is not None:
             if marker and marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence):
@@ -105,7 +154,7 @@ def classify(text):
             kind, fence = "fence", marker.group(1)
         elif BLANK.match(line):
             kind = "blank"
-        elif INDENTED.match(line) and previous in ("blank", "code"):
+        elif indent >= code_from and previous in ("blank", "code"):
             kind = "code"
         else:
             kind = "text"
@@ -114,7 +163,40 @@ def classify(text):
     return kinds
 
 
-def blocks(kinds):
+def is_delimiter_row(line):
+    """True for the ``|---|:--:|`` row that makes a GFM table a table."""
+    if len(line) - len(line.lstrip(" ")) > 3:
+        return False
+    body = line.strip()
+    if "|" not in body or "-" not in body:
+        return False
+    if body.startswith("|"):
+        body = body[1:]
+    if body.endswith("|"):
+        body = body[:-1]
+    cells = body.split("|")
+    return bool(cells) and all(TABLE_CELL.fullmatch(cell.strip()) for cell in cells)
+
+
+def table_rows(lines):
+    """Which lines GFM parses as table rows, so each cell is its own inline context.
+
+    A ``|`` line is a row only if a delimiter row follows it (it is the header) or
+    the line above already was a row. Anything else -- "| and @someone here |" in
+    the middle of a paragraph -- is a lazy continuation, and splitting there hides
+    an open code span from the line below.
+    """
+    rows = [False] * len(lines)
+    for index, line in enumerate(lines):
+        if not PIPE_LINE.match(line):
+            continue
+        following = lines[index + 1] if index + 1 < len(lines) else ""
+        if is_delimiter_row(following) or (index and rows[index - 1]):
+            rows[index] = True
+    return rows
+
+
+def blocks(kinds, rows):
     """Line indices of every block that carries inline code, in document order."""
     found = []
     current = []
@@ -124,7 +206,7 @@ def blocks(kinds):
                 found.append(current)
                 current = []
             continue
-        if BLOCK_START.match(line) and current:
+        if (rows[index] or BLOCK_START.match(line)) and current:
             found.append(current)
             current = []
         current.append(index)
@@ -191,7 +273,7 @@ def scrub_block(text):
 def scrub(text):
     kinds = classify(text)
     lines = [line for _, line in kinds]
-    for block in blocks(kinds):
+    for block in blocks(kinds, table_rows(lines)):
         scrubbed = scrub_block("\n".join(lines[index] for index in block)).split("\n")
         assert len(scrubbed) == len(block), "scrubbing must not change the line count"
         for offset, line in enumerate(scrubbed):
@@ -200,7 +282,11 @@ def scrub(text):
 
 
 def main():
-    sys.stdout.write(scrub(sys.stdin.read()))
+    # Bytes in, bytes out. The body is assembled from upstream text over the
+    # network, and one stray non-UTF-8 byte there must not kill the daily bump:
+    # surrogateescape round-trips whatever was not valid UTF-8 unchanged.
+    text = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+    sys.stdout.buffer.write(scrub(text).encode("utf-8", "surrogateescape"))
 
 
 if __name__ == "__main__":

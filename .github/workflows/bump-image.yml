@@ -179,6 +179,14 @@ jobs:
         # is the fix; this is what stops it rotting. Deliberately before the nix
         # installer: it needs bash and python3 only, and if it fails, nothing
         # downstream about the bump is worth reading.
+        #
+        # GH_TOKEN buys the second oracle: the suite's own structural checker
+        # shares the tool's block model, so it can agree with a wrong model and
+        # call a live mention clean. With a token the suite also asks GitHub how
+        # the body actually renders. It is a bonus, not a dependency -- without
+        # a token those checks report skipped and the rest still gates.
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: ./tests/test-no-mentions.sh
 
       - uses: DeterminateSystems/nix-installer-action@v14
