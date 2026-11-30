@@ -31,15 +31,16 @@ on:
         type: string
   # Only the `verify` job listens for this; `bump` is guarded off below.
   # Without this trigger the verify job can never run at all.
+  #
+  # No path filter, on purpose, and it has to stay that way: `verify` is a
+  # required status check on main, and a required check that a paths filter
+  # suppresses never reports at all -- the PR sits on "Expected -- Waiting for
+  # status to be reported" and cannot merge. That is a worse hole than the one
+  # the filter closed. A README-only PR paying a few minutes of nix is the price
+  # of the gate actually gating.
   pull_request:
     paths:
-      - 'nixos/module.nix'
-      - '.github/workflows/bump-image.yml'
-      - 'scripts/bump-image.sh'
-      # The no-mention gate below guards these, so a PR that changes only them
-      # has to run it -- otherwise the gate never sees the thing it gates.
-      - 'scripts/no-mentions'
-      - 'tests/**'
+      - '**'
 
 permissions:
   contents: write
