@@ -36,6 +36,10 @@ on:
       - 'nixos/module.nix'
       - '.github/workflows/bump-image.yml'
       - 'scripts/bump-image.sh'
+      # The no-mention gate below guards these, so a PR that changes only them
+      # has to run it -- otherwise the gate never sees the thing it gates.
+      - 'scripts/no-mentions'
+      - 'tests/**'
 
 permissions:
   contents: write
@@ -167,6 +171,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: No-mention gate
+        # The bump PR body carries upstream text verbatim, and a bare @handle in
+        # a PR body is a mention: that person is notified and subscribed. Issue
+        # #50 -- PR #49 alone pinged 18 upstream strangers. scripts/no-mentions
+        # is the fix; this is what stops it rotting. Deliberately before the nix
+        # installer: it needs bash and python3 only, and if it fails, nothing
+        # downstream about the bump is worth reading.
+        run: ./tests/test-no-mentions.sh
 
       - uses: DeterminateSystems/nix-installer-action@v14
 
