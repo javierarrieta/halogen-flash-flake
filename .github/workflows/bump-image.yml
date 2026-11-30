@@ -277,5 +277,12 @@ jobs:
             exit 1
           fi
 
+      - name: Unit invariance across a weights bump
+        # The repo's other test. It evaluates the module twice, so it needs nix
+        # and cannot join the no-mention gate before the installer. Without this
+        # step it only ever ran by hand, and a weights bump that leaked
+        # ${targetRevision} into a unit would restart the engine in prod.
+        run: ./tests/test-unit-invariance.sh
+
       - name: Flake check
         run: nix flake check --no-build
