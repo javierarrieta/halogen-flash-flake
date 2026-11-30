@@ -721,4 +721,21 @@ fi
   fi
 } >"${BODY_FILE}"
 
+# --- 9. take the pings out of what was just written ---------------------------
+# Everything upstream-sourced above goes in verbatim, and the upstream CHANGELOG
+# thanks a reporter by handle on nearly every entry ("Thanks @pugant for the
+# report"). A bare @handle in a PR body is a GitHub mention: that person is
+# notified and subscribed to the thread. That is issue #50 -- PR #49 alone named
+# 18 people who never asked to be here, and the schedule repeats it daily.
+#
+# scripts/no-mentions wraps each handle in backticks, which GitHub's mention
+# filter ignores, so the name still reads and nobody is notified. It runs here,
+# once, over the finished body: one choke point, so no section -- this one or one
+# added later -- reaches a body without passing through it.
+#
+# A failure here aborts the run (set -e) rather than sending the body as it was.
+# A red bump is an inconvenience; pinging strangers is the complaint.
+"${BASH_SOURCE[0]%/*}/no-mentions" <"${BODY_FILE}" >"${BODY_FILE}.sanitized"
+mv "${BODY_FILE}.sanitized" "${BODY_FILE}"
+
 echo "PR body written to ${BODY_FILE}"
