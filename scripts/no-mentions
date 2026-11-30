@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+r"""Neutralise GitHub @mentions in a markdown body: read stdin, write stdout.
+
+A bare ``@handle`` anywhere in an issue or pull request body is a mention -- the
+named person is notified and subscribed to the thread, whether or not they ever
+asked to be there. ``scripts/bump-image.sh`` pastes upstream text (the
+CHANGELOG, which thanks a reporter on nearly every entry, and upstream commit
+subjects) straight into the bump PR body, so every bump PR pinged a dozen
+strangers. See issue #50.
+
+Wrapping the handle in backticks fixes it: GitHub's mention filter
+(``HTMLPipeline::NodeFilter::MentionFilter``) ignores text inside `` ``` ``
+fences and ``<code>`` elements, so `` `@someone` `` renders as a name and
+notifies nobody. Backslash-escaping (``\@someone``) does NOT work on GitHub
+(github/markup#1168), which is why this rewrites rather than escapes.
+
+What is left alone, on purpose:
+  * text inside a fenced block or an inline code span -- rewriting it would show
+    literal backticks, and GitHub cannot make a mention out of it anyway;
+  * ``@`` glued to a preceding word character (``dev@example.com``,
+    ``image:0.18.21@sha256:...``) -- GitHub needs a boundary before the ``@``.
+
+An unclosed fence runs to the end of the input, exactly as CommonMark and GitHub
+render it: the CHANGELOG slice is truncated by ``head``, so that shape is real,
+and everything after a dangling fence is code to everyone reading it.
+"""
+import re
+import sys
+
+# Opening/closing fence: up to three leading spaces, then three or more of one
+# character. The closer must be the same character and at least as long.
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+# Inline code span, kept per line: a run of backticks, anything that is not a
+# backtick in between, the same run again. Not crossing newlines limits what a
+# stray unbalanced backtick can hide.
+INLINE = re.compile(r"(`+)([^\n]*?)\1")
+# Something GitHub would read as a mention: a boundary, @, a username (alphanumerics
+# and single hyphens, up to 39), and an optional /team suffix.
+HANDLE = re.compile(
+    r"(?<![A-Za-z0-9])@"
+    r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)"
+    r"(?:/[A-Za-z0-9][A-Za-z0-9-]*)?"
+)
+
+
+def wrap_prose(text):
+    """Wrap every mention-shaped token in ``text``, which holds no code span."""
+    return HANDLE.sub(lambda m: "`" + m.group(0) + "`", text)
+
+
+def scrub_line(line):
+    """Wrap handles in ``line`` except where they sit inside an inline code span."""
+    parts = []
+    pos = 0
+    for span in INLINE.finditer(line):
+        parts.append(wrap_prose(line[pos:span.start()]))
+        parts.append(span.group(0))
+        pos = span.end()
+    parts.append(wrap_prose(line[pos:]))
+    return "".join(parts)
+
+
+def scrub(text):
+    out = []
+    fence = None
+    for line in text.split("\n"):
+        match = FENCE.match(line)
+        if match:
+            marker = match.group(1)
+            if fence is None:
+                fence = marker
+            elif marker[0] == fence[0] and len(marker) >= len(fence):
+                fence = None
+            out.append(line)
+            continue
+        out.append(line if fence is not None else scrub_line(line))
+    return "\n".join(out)
+
+
+def main():
+    sys.stdout.write(scrub(sys.stdin.read()))
+
+
+if __name__ == "__main__":
+    main()
