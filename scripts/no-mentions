@@ -15,10 +15,36 @@ notifies nobody. Backslash-escaping (``\@someone``) does NOT work on GitHub
 (github/markup#1168), which is why this rewrites rather than escapes.
 
 What is left alone, on purpose:
-  * text inside a fenced block or an inline code span -- rewriting it would show
-    literal backticks, and GitHub cannot make a mention out of it anyway;
+  * text inside a fenced block, an indented block, or a code span -- rewriting it
+    would show literal backticks, and GitHub cannot make a mention out of it;
   * ``@`` glued to a preceding word character (``dev@example.com``,
     ``image:0.18.21@sha256:...``) -- GitHub needs a boundary before the ``@``.
+
+Why backticks alone are not enough
+----------------------------------
+Wrapping only neutralises the handle if the two backticks pair with *each
+other*. CommonMark pairs a run of N backticks with the next run of exactly N,
+and a code span may cross lines inside one paragraph -- the upstream CHANGELOG
+really does this (PR #49 body, "(`prompt is\n  long: N tokens > M maximum`)").
+When an opener is still looking for its closer, the inserted backticks are
+consumed as *that* closer and the handle is prose again:
+
+    in : - Message (`prompt is long @pugant here
+         too long`). Fixed.
+    bad: - Message (`prompt is long `@pugant` here
+         too long`). Fixed.
+
+``bad`` reads as the spans "prompt is long " and " here\ntoo long", so @pugant
+pings -- the exact thing this script exists to stop. So the code-span structure
+is computed *before* anything is rewritten, per block:
+
+  * a handle inside a computed span is left exactly as it is;
+  * a handle in prose with no unmatched opener before it is wrapped -- with
+    nothing pending, the inserted pair necessarily pairs with itself;
+  * a handle in prose that has an unmatched opener before it cannot be wrapped,
+    so its ``@`` becomes U+FF20 FULLWIDTH COMMERCIAL AT (``＠``), which reads as
+    an ``@`` to a human and is not the ASCII ``@`` the mention filter looks for.
+    Rare by construction: it needs a backtick that never closes.
 
 An unclosed fence runs to the end of the input, exactly as CommonMark and GitHub
 render it: the CHANGELOG slice is truncated by ``head``, so that shape is real,
@@ -27,13 +53,11 @@ and everything after a dangling fence is code to everyone reading it.
 import re
 import sys
 
+FULLWIDTH_AT = "\uff20"
+
 # Opening/closing fence: up to three leading spaces, then three or more of one
 # character. The closer must be the same character and at least as long.
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-# Inline code span, kept per line: a run of backticks, anything that is not a
-# backtick in between, the same run again. Not crossing newlines limits what a
-# stray unbalanced backtick can hide.
-INLINE = re.compile(r"(`+)([^\n]*?)\1")
 # Something GitHub would read as a mention: a boundary, @, a username (alphanumerics
 # and single hyphens, up to 39), and an optional /team suffix.
 HANDLE = re.compile(
@@ -41,40 +65,138 @@ HANDLE = re.compile(
     r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)"
     r"(?:/[A-Za-z0-9][A-Za-z0-9-]*)?"
 )
+BLANK = re.compile(r"^\s*$")
+# A line that starts a new block, and so starts a new inline-code context: a
+# code span cannot reach across it. Every pattern here only ever *shortens* the
+# stretch a span can reach, which errs towards the fullwidth-@ fallback rather
+# than towards a live ping. Lazy paragraph continuations (an indented "  long:
+# N tokens > M maximum`)") deliberately match none of them -- resetting there
+# would hide an open span and put a handle back in prose.
+BLOCK_START = re.compile(
+    r"^ {0,3}(?:"
+    r"#{1,6}(?:\s|$)"  # ATX heading
+    r"|>"  # block quote
+    r"|[-*+][ \t]"  # bullet list item
+    r"|\d{1,9}[.)][ \t]"  # ordered list item
+    r"|(?:-{3,}|={3,}|\*{3,}|_{3,})[ \t]*$"  # thematic break / setext underline
+    r"|\|"  # table row: GitHub parses each cell as its own inline context
+    r"|</?[A-Za-z][^>]*>[ \t]*$"  # HTML block line (<details>, </details>, ...)
+    r")"
+)
+# Four or more leading spaces. Only counted as code after a blank line or after
+# another such line: indented code cannot interrupt a paragraph, so anything
+# else stays prose (and prose is where wrapping is both needed and safe).
+INDENTED = re.compile(r"^ {4,}\S")
 
 
-def wrap_prose(text):
-    """Wrap every mention-shaped token in ``text``, which holds no code span."""
-    return HANDLE.sub(lambda m: "`" + m.group(0) + "`", text)
+def classify(text):
+    """Tag every line as ``fence``, ``code`` (fenced or indented), ``blank`` or ``text``."""
+    kinds = []
+    fence = None
+    previous = "blank"
+    for line in text.split("\n"):
+        marker = FENCE.match(line)
+        if fence is not None:
+            if marker and marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence):
+                kind, fence = "fence", None
+            else:
+                kind = "code"
+        elif marker:
+            kind, fence = "fence", marker.group(1)
+        elif BLANK.match(line):
+            kind = "blank"
+        elif INDENTED.match(line) and previous in ("blank", "code"):
+            kind = "code"
+        else:
+            kind = "text"
+        kinds.append((kind, line))
+        previous = kind
+    return kinds
 
 
-def scrub_line(line):
-    """Wrap handles in ``line`` except where they sit inside an inline code span."""
-    parts = []
-    pos = 0
-    for span in INLINE.finditer(line):
-        parts.append(wrap_prose(line[pos:span.start()]))
-        parts.append(span.group(0))
-        pos = span.end()
-    parts.append(wrap_prose(line[pos:]))
-    return "".join(parts)
+def blocks(kinds):
+    """Line indices of every block that carries inline code, in document order."""
+    found = []
+    current = []
+    for index, (kind, line) in enumerate(kinds):
+        if kind != "text" or BLANK.match(line):
+            if current:
+                found.append(current)
+                current = []
+            continue
+        if BLOCK_START.match(line) and current:
+            found.append(current)
+            current = []
+        current.append(index)
+    if current:
+        found.append(current)
+    return found
+
+
+def code_spans(text):
+    """Closed ``(start, end)`` code spans in ``text``, and the last unmatched opener.
+
+    CommonMark's rule, which is what GitHub renders: a run of N backticks opens
+    and the next run of exactly N closes it; a run of any other length is span
+    content. Runs cross lines -- that is the case a per-line scan misses. At most
+    one run can be left unmatched, and it is the one that would swallow an
+    inserted backtick.
+    """
+    spans = []
+    open_at = None
+    open_len = 0
+    index = 0
+    while index < len(text):
+        if text[index] != "`":
+            index += 1
+            continue
+        end = index
+        while end < len(text) and text[end] == "`":
+            end += 1
+        run = end - index
+        if open_at is None:
+            open_at, open_len = index, run
+        elif run == open_len:
+            spans.append((open_at + open_len, index))
+            open_at = None
+        index = end
+    return spans, open_at
+
+
+def scrub_block(text):
+    """Neutralise every mention-shaped token in one block of prose."""
+    spans, dangling = code_spans(text)
+    edits = []
+    for match in HANDLE.finditer(text):
+        at = match.start()
+        if any(start <= at < end for start, end in spans):
+            continue  # already code to GitHub; rewriting it would only show backticks
+        if dangling is not None and dangling < at:
+            # An opener is still looking for its closer, so it would take the
+            # inserted backtick and leave the handle in prose. Neutralise
+            # without backticks instead.
+            edits.append((match.start(), match.end(), FULLWIDTH_AT + match.group(0)[1:]))
+        else:
+            edits.append((match.start(), match.end(), "`" + match.group(0) + "`"))
+    out = []
+    position = 0
+    for start, end, replacement in edits:
+        out.append(text[position:start])
+        out.append(replacement)
+        position = end
+    out.append(text[position:])
+    return "".join(out)
 
 
 def scrub(text):
-    out = []
-    fence = None
-    for line in text.split("\n"):
-        match = FENCE.match(line)
-        if match:
-            marker = match.group(1)
-            if fence is None:
-                fence = marker
-            elif marker[0] == fence[0] and len(marker) >= len(fence):
-                fence = None
-            out.append(line)
-            continue
-        out.append(line if fence is not None else scrub_line(line))
-    return "\n".join(out)
+    kinds = classify(text)
+    lines = [line for _, line in kinds]
+    for block in blocks(kinds):
+        scrubbed = scrub_block("\n".join(lines[index] for index in block)).split("\n")
+        assert len(scrubbed) == len(block), "scrubbing must not change the line count"
+        for offset, line in enumerate(scrubbed):
+            lines[block[offset]] = line
+    return "\n".join(lines)
 
 
 def main():

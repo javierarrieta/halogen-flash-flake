@@ -729,13 +729,21 @@ fi
 # 18 people who never asked to be here, and the schedule repeats it daily.
 #
 # scripts/no-mentions wraps each handle in backticks, which GitHub's mention
-# filter ignores, so the name still reads and nobody is notified. It runs here,
+# filter ignores, so the name still reads and nobody is notified. Where a
+# backtick would not pair with itself it substitutes a non-mention @ instead --
+# see its docstring for why wrapping alone is not always enough. It runs here,
 # once, over the finished body: one choke point, so no section -- this one or one
 # added later -- reaches a body without passing through it.
 #
 # A failure here aborts the run (set -e) rather than sending the body as it was.
 # A red bump is an inconvenience; pinging strangers is the complaint.
-"${BASH_SOURCE[0]%/*}/no-mentions" <"${BODY_FILE}" >"${BODY_FILE}.sanitized"
+#
+# Resolved to an absolute directory rather than `${BASH_SOURCE[0]%/*}`: that
+# strips nothing when the script is invoked without a path component (`bash
+# bump-image.sh` from scripts/), so it would look for `bump-image.sh/no-mentions`
+# and set -e would take the whole bump down with it.
+NO_MENTIONS_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+"${NO_MENTIONS_DIR}/no-mentions" <"${BODY_FILE}" >"${BODY_FILE}.sanitized"
 mv "${BODY_FILE}.sanitized" "${BODY_FILE}"
 
 echo "PR body written to ${BODY_FILE}"

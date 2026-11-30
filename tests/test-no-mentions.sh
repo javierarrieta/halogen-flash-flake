@@ -14,6 +14,12 @@
 # handle still reads as a name and pings nobody. Backslash-escaping (`\@user`)
 # does NOT work on GitHub -- github/markup#1168 -- so it is not an option.
 #
+# Wrapping is only neutral when the two backticks pair with each other, and
+# CommonMark pairs a run of N backticks with the next run of exactly N, across
+# lines. The first version of the tool scanned one line at a time and so missed
+# the multi-line code spans the upstream CHANGELOG actually contains; sections
+# 3a-3d below are that bug, pinned.
+#
 # Run from the repo root: ./tests/test-no-mentions.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -29,18 +35,104 @@ ok() { echo "ok: $*"; }
 
 san() { printf '%s\n' "$1" | "$SANITIZER"; }
 
-# Oracle, deliberately stricter than the implementation: every mention-shaped
-# token in the text must sit right after a backtick (i.e. inside a code span) or
-# be glued to a preceding word character (an email, or `image:1.2.3@sha256:...`,
-# neither of which GitHub can turn into a mention). Anything else is a ping.
-# `@@` diff hunk headers do not match: the second @ is followed by a space.
+# Oracle: print every handle that GitHub would still read as a mention.
+#
+# A handle is safe if it is glued to a preceding word character (an email, or
+# `image:1.2.3@sha256:...`, neither of which GitHub can turn into a mention), or
+# if it sits inside a code span. Spans are computed the way CommonMark computes
+# them -- a run of N backticks closes on the next run of exactly N, and a span
+# reaches across the lines of its block -- because "the character before the @
+# is a backtick" is NOT evidence of safety: an unclosed opener earlier in the
+# block makes that backtick a closer, and the handle is prose again.
+#
+# The block boundaries (blank line, fence, heading, list item, table row, HTML
+# line) are shared with the tool deliberately; a line-local check cannot infer
+# them at all. What is independent here is the span algorithm, which is what the
+# first version of the tool got wrong.
 bare_handles() {
   python3 -c '
 import re, sys
 text = sys.stdin.read()
-bad = re.findall(r"(?<![A-Za-z0-9`])@[A-Za-z0-9][A-Za-z0-9-]{0,38}", text)
-for b in bad:
-    print(b)
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+BLANK = re.compile(r"^\s*$")
+INDENTED = re.compile(r"^ {4,}\S")
+BLOCK = re.compile(
+    r"^ {0,3}(?:"
+    r"#{1,6}(?:\s|$)|>|[-*+][ \t]|\d{1,9}[.)][ \t]"
+    r"|(?:-{3,}|={3,}|\*{3,}|_{3,})[ \t]*$|\|"
+    r"|</?[A-Za-z][^>]*>[ \t]*$"
+    r")"
+)
+HANDLE = re.compile(
+    r"(?<![A-Za-z0-9])@"
+    r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)"
+    r"(?:/[A-Za-z0-9][A-Za-z0-9-]*)?"
+)
+
+kinds = []
+fence = None
+previous = "blank"
+for line in text.split("\n"):
+    marker = FENCE.match(line)
+    if fence is not None:
+        if marker and marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence):
+            kind, fence = "fence", None
+        else:
+            kind = "code"
+    elif marker:
+        kind, fence = "fence", marker.group(1)
+    elif BLANK.match(line):
+        kind = "blank"
+    elif INDENTED.match(line) and previous in ("blank", "code"):
+        kind = "code"
+    else:
+        kind = "text"
+    kinds.append((kind, line))
+    previous = kind
+
+def spans(block):
+    out = []
+    open_at = None
+    open_len = 0
+    i = 0
+    while i < len(block):
+        if block[i] != "`":
+            i += 1
+            continue
+        end = i
+        while end < len(block) and block[end] == "`":
+            end += 1
+        run = end - i
+        if open_at is None:
+            open_at, open_len = i, run
+        elif run == open_len:
+            out.append((open_at + open_len, i))
+            open_at = None
+        i = end
+    return out
+
+block = []
+blocks = []
+for kind, line in kinds:
+    if kind != "text" or BLANK.match(line):
+        if block:
+            blocks.append(block)
+            block = []
+        continue
+    if BLOCK.match(line) and block:
+        blocks.append(block)
+        block = []
+    block.append(line)
+if block:
+    blocks.append(block)
+
+for block in blocks:
+    text_block = "\n".join(block)
+    closed = spans(text_block)
+    for match in HANDLE.finditer(text_block):
+        if any(start <= match.start() < end for start, end in closed):
+            continue
+        print(match.group(0))
 '
 }
 
@@ -70,6 +162,85 @@ else
   fail "commit subject still pings: $out"
 fi
 
+# --- 3a. a code span that closes on the NEXT line, handle on the opener ------
+# The shape that broke the first version: PR #49 body, "(`prompt is\n  long: N
+# tokens > M maximum`)". Wrapping here inserts a backtick that the open span
+# swallows as its closer, which puts the handle back in prose and pings.
+multiline=$(cat <<'EOF'
+- Message (`prompt is long @pugant here
+  too long`). Fixed.
+EOF
+)
+out="$(printf '%s\n' "$multiline" | "$SANITIZER")"
+if [ "$out" != "$multiline" ]; then
+  fail "rewrote a handle already inside a multi-line code span:
+$out"
+elif [ -n "$(printf '%s\n' "$out" | bare_handles)" ]; then
+  fail "multi-line code span still pings: $out"
+else
+  ok "handle inside a multi-line code span is left alone and does not ping"
+fi
+
+# --- 3b. same span, handle on the line that closes it ------------------------
+closer=$(cat <<'EOF'
+- Refused over context (`prompt is
+  long: N tokens > M maximum`), which Claude Code retries on. Thanks @pugant.
+EOF
+)
+out="$(printf '%s\n' "$closer" | "$SANITIZER")"
+expected=$(cat <<'EOF'
+- Refused over context (`prompt is
+  long: N tokens > M maximum`), which Claude Code retries on. Thanks `@pugant`.
+EOF
+)
+if [ "$out" != "$expected" ]; then
+  fail "handle on the closing line of a multi-line span not wrapped:
+$out"
+elif [ -n "$(printf '%s\n' "$out" | bare_handles)" ]; then
+  fail "closing-line case still pings: $out"
+else
+  ok "handle after a closed multi-line span is wrapped"
+fi
+
+# --- 3c. a backtick that never closes ----------------------------------------
+# Nothing to pair with, so GitHub renders the backtick literally and the handle
+# is prose. Backticks cannot help here; the @ has to go fullwidth instead.
+out="$(san 'use `flag to fix it. Thanks @x for the report')"
+if [ "$out" = 'use `flag to fix it. Thanks ＠x for the report' ]; then
+  ok "unmatched backtick falls back to a non-mention @"
+else
+  fail "unmatched backtick mishandled: $out"
+fi
+out="$(san 'use `flag to fix it. Thanks @x for the report')"
+if [ "$(printf '%s\n' "$out" | bare_handles)" != "" ]; then
+  fail "unmatched backtick still pings: $out"
+else
+  ok "unmatched backtick leaves no live mention"
+fi
+once="$(san 'use `flag to fix it. Thanks @x for the report')"
+twice="$(printf '%s\n' "$once" | "$SANITIZER")"
+if [ "$once" = "$twice" ]; then
+  ok "the fullwidth fallback is idempotent"
+else
+  fail "fullwidth fallback is not idempotent:
+ once: $once
+twice: $twice"
+fi
+
+# --- 3d. an opener left open on an earlier line of the same block ------------
+openblock=$(cat <<'EOF'
+a `
+b ` c ` d @x here
+EOF
+)
+out="$(printf '%s\n' "$openblock" | "$SANITIZER")"
+if [ -n "$(printf '%s\n' "$out" | bare_handles)" ]; then
+  fail "handle after an opener carried in from an earlier line still pings:
+$out"
+else
+  ok "opener carried in from an earlier line is accounted for"
+fi
+
 # --- 4. text already inside inline code is left exactly as it was ------------
 for s in \
   'pull it: `sudo podman pull ghcr.io/peonist-ai/halogen-flash-server:0.18.21@sha256:21006e5347f974`' \
@@ -86,6 +257,22 @@ for s in \
   fi
 done
 
+# --- 4a. an indented code block is left exactly as it was --------------------
+indented=$(cat <<'EOF'
+pinned digest:
+
+    sudo podman pull ghcr.io/peonist-ai/halogen-flash-server:0.20.2
+    Thanks @pugant for the report
+EOF
+)
+out="$(printf '%s\n' "$indented" | "$SANITIZER")"
+if [ "$out" != "$indented" ]; then
+  fail "rewrote an indented code block:
+$out"
+else
+  ok "indented code block passes through byte-identical"
+fi
+
 # --- 5. fenced blocks are left exactly as they were --------------------------
 fenced='before
 ```diff
@@ -99,6 +286,24 @@ if [ "$out" = "$fenced" ]; then
   ok "fenced diff passes through byte-identical"
 else
   fail "rewrote a fenced block:
+$out"
+fi
+
+# --- 5a. tilde fences too -----------------------------------------------------
+tildes='before
+~~~
+Thanks @someone for the report
+~~~
+after @Tsury'
+out="$(san "$tildes")"
+if [ "$out" = 'before
+~~~
+Thanks @someone for the report
+~~~
+after `@Tsury`' ]; then
+  ok "tilde fence treated as code, prose after it still scrubbed"
+else
+  fail "tilde fence mishandled:
 $out"
 fi
 
@@ -209,14 +414,31 @@ else
   fail "mangled the fenced contract diff:
 $out"
 fi
+if printf '%s\n' "$out" | grep -qF 'Thanks `@wangbinyq` and `@Tsury` for the'; then
+  ok "handles across a wrapped changelog line are both neutralised"
+else
+  fail "handle on a continuation line missed:
+$out"
+fi
 
 # --- 11. the wiring: bump-image.sh must run the body through it --------------
 # The sanitizer only helps if the body actually passes through it. This is the
-# one assertion that covers the call site rather than the tool.
-if grep -qE 'no-mentions.*BODY_FILE|BODY_FILE.*no-mentions' scripts/bump-image.sh; then
-  ok "bump-image.sh pipes the PR body through the sanitizer"
+# one assertion that covers the call site rather than the tool. Comment lines
+# are stripped first: a call commented out is not a call, and the prose above it
+# mentions both the tool and BODY_FILE.
+code="$(grep -vE '^[[:space:]]*#' scripts/bump-image.sh)"
+if ! printf '%s\n' "$code" | grep -qE 'no-mentions.*<.*BODY_FILE'; then
+  fail "scripts/bump-image.sh never feeds BODY_FILE to ${SANITIZER} (a comment, or a call that reads something else, is not a call)"
 else
-  fail "scripts/bump-image.sh writes BODY_FILE without running it through ${SANITIZER}"
+  ok "bump-image.sh pipes the PR body through the sanitizer"
+fi
+
+# The call has to resolve from wherever the script is invoked, not from a
+# directory it happens to assume.
+if printf '%s\n' "$code" | grep -q 'BASH_SOURCE\[0\]%/\*'; then
+  fail "bump-image.sh locates the sanitizer with an unguarded \${BASH_SOURCE[0]%/*}"
+else
+  ok "bump-image.sh locates the sanitizer by resolved directory"
 fi
 
 if [ "$status" -eq 0 ]; then
