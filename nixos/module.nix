@@ -473,7 +473,10 @@ let
     done
 
     if [ -n "$HALOGEN_DIGEST" ]; then
-      if "$podman" images --no-trunc --format '{{.Id}}' | grep -qxF "$HALOGEN_DIGEST"; then
+      # {{.Id}} is the image's config digest, not the manifest digest in a
+      # pinned reference, so this compared two different hashes and could never
+      # match: the offline fallback never fired. Compare manifest digests.
+      if "$podman" images --digests --format '{{.Digest}}' | grep -qxF "$HALOGEN_DIGEST"; then
         echo "halogen-flash: pull failed, pinned digest already in local storage"
         exit 0
       fi
