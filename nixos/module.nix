@@ -44,6 +44,25 @@
 #     it would make every bump after the first silently do nothing.
 # tests/test-unit-invariance.sh asserts the first and pins the second.
 #
+# The image gets the same treatment, for the same reason. With `pull.enable`
+# the role units run a CONSTANT local tag (`localImage`) and only the pull unit
+# names the reviewed digest. That matters because the role unit is ordered after
+# the pull unit: a digest in the role unit's ExecStart makes an image bump
+# rewrite that unit, switch-to-configuration restarts it, and the download the
+# pull unit is doing sits INSIDE the outage -- stop the server, fetch GiBs,
+# start the server. With the digest confined to the pull unit, the bump restarts
+# only the pull unit; it pulls and tags while the old container keeps serving,
+# and then restarts the server once, after the bytes are on disk. The remaining
+# window is the weight load, which is the floor on this hardware (one GTT pool,
+# `--rm --replace`, ~83 GiB peak: two containers cannot overlap).
+#
+# That is also why the pull unit runs as root and drops to the service user for
+# podman only: rootless podman stores images per user, so the pull must happen
+# as that user, while the restart needs root. Same split as the weights sync.
+# tests/test-unit-invariance.sh pins the whole thing: role units byte-identical
+# across two image digests, no digest anywhere but the pull unit, and the pull
+# unit changing (it is the trigger).
+#
 # Disk is capped at TWO versions: the sync unit prunes every version dir that
 # is not the live one before it starts a fetch, so a revision bump never needs
 # room for three. That prune is unchanged and load-bearing.
@@ -437,6 +456,22 @@ let
         digest = "";
       };
 
+  # The reference the ROLE units run. Deliberately not `cfg.image`: naming the
+  # reviewed digest there puts it in the role unit's ExecStart, and
+  # switch-to-configuration restarts any unit whose generated text changed. The
+  # role unit is ordered after the pull unit, so an image bump then becomes
+  # "stop the server, download several GiB, start the server" — the download is
+  # inside the outage, which is the whole thing `pull.enable` was supposed to
+  # buy. Publishing the pinned image under a constant local tag moves the digest
+  # into the pull unit alone; that unit restarts the server once, after the
+  # bytes are already on disk, so the outage is the weight load only.
+  #
+  # Same shape as `current` for the weights tree, for the same reason, and
+  # pinned by tests/test-unit-invariance.sh (role units byte-identical across
+  # image values).
+  localImage = "localhost/halogen-flash-server:pinned";
+  runImage = if cfg.pull.enable then localImage else cfg.image;
+
   # Shared by the role units and the pull unit. Rootless podman needs $HOME
   # (its storage lives under it) and XDG_RUNTIME_DIR (systemd sets neither
   # for system units with User=); root runs need neither.
@@ -448,45 +483,118 @@ let
     "XDG_RUNTIME_DIR=/run/user/${toString config.users.users.${cfg.user}.uid}"
   ];
 
-  # Pull the pinned image, but never let a dead registry take the server
-  # down. If the pull fails and the exact artifact is already in local
-  # storage, those are the same bytes we would have pulled, so succeed
-  # anyway. With a digest-pinned `image` that equivalence is provable; with
-  # a bare tag it is a guess, which is what the `pull` warning is about.
+  # Pull the pinned image, publish it under the constant `localImage` tag, then
+  # move the server onto it — but never let a dead registry take the server
+  # down. If the pull fails and the exact artifact is already in local storage,
+  # those are the same bytes we would have pulled, so succeed anyway. With a
+  # digest-pinned `image` that equivalence is provable; with a bare tag it is a
+  # guess, which is what the `pull` warning is about.
   #
-  # Retries live here rather than in systemd Restart=, which is not
-  # meaningful for a Type=oneshot unit.
+  # The restart is conditional on the tag actually moving, and it is
+  # `try-restart`, so a server that is down is never started here. Both matter:
+  # on a boot the role unit has not started yet (it is ordered after this unit),
+  # so a restart job there would collide with its own pending start for no
+  # benefit — it starts on `localImage` anyway.
+  #
+  # Retries live here rather than in systemd Restart=, which is not meaningful
+  # for a Type=oneshot unit.
   pullScript = ''
     set -u
-    podman="${podmanPkg}/bin/podman"
+
+    # Rootless podman keeps images in the service user's storage, so the pull
+    # and the tag must happen as that user; the restart needs root. This unit
+    # is therefore root and drops for podman — the same split the weights sync
+    # uses, for the same reason. As root the wrapper is a no-op.
+    podman() {
+      ${lib.optionalString (cfg.user != "root")
+        ''runuser -u "$HALOGEN_SERVICE_USER" -- ${pkgs.util-linux}/bin/env HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" ''
+      }${podmanPkg}/bin/podman "$@"
+    }
+
+    systemctl="${pkgs.systemd}/bin/systemctl"
+    restartUnits=${lib.escapeShellArg (lib.concatMapStringsSep " " (u: u + ".service") roleUnitNames)}
+
     attempts=3
     n=1
 
     while [ "$n" -le "$attempts" ]; do
-      if "$podman" pull --quiet "$HALOGEN_IMAGE"; then
+      if podman pull --quiet "$HALOGEN_IMAGE"; then
         echo "halogen-flash: pulled $HALOGEN_IMAGE"
-        exit 0
+        n=0
+        break
       fi
       echo "halogen-flash: pull attempt $n/$attempts failed for $HALOGEN_IMAGE" >&2
       n=$((n + 1))
       if [ "$n" -le "$attempts" ]; then sleep 15; fi
     done
 
-    if [ -n "$HALOGEN_DIGEST" ]; then
-      # {{.Id}} is the image's config digest, not the manifest digest in a
-      # pinned reference, so this compared two different hashes and could never
-      # match: the offline fallback never fired. Compare manifest digests.
-      if "$podman" images --digests --format '{{.Digest}}' | grep -qxF "$HALOGEN_DIGEST"; then
-        echo "halogen-flash: pull failed, pinned digest already in local storage"
-        exit 0
+    if [ "$n" -ne 0 ]; then
+      if [ -n "$HALOGEN_DIGEST" ]; then
+        # Compare MANIFEST digests. `{{.Id}}` is the image's config digest, a
+        # different hash from the `sha256:` in a pinned reference -- the old
+        # `--no-trunc --format '{{.Id}}' | grep -qxF "$HALOGEN_DIGEST"` compared
+        # the two and could never match, so this offline fallback never fired
+        # and a registry outage took the server down instead of being ignored.
+        # Measured on llm01 2026-12-03: reference sha256:ef239a9d…, image id
+        # 1f004a5a…, i.e. not the same value.
+        if podman images --digests --format '{{.Digest}}' | grep -qxF "$HALOGEN_DIGEST"; then
+          echo "halogen-flash: pull failed, pinned digest already in local storage"
+        else
+          echo "halogen-flash: pull failed and $HALOGEN_IMAGE is not available locally" >&2
+          exit 1
+        fi
+      elif podman image exists "$HALOGEN_IMAGE"; then
+        echo "halogen-flash: pull failed, tag already in local storage (mutable tag: not necessarily current)" >&2
+      else
+        echo "halogen-flash: pull failed and $HALOGEN_IMAGE is not available locally" >&2
+        exit 1
       fi
-    elif "$podman" image exists "$HALOGEN_IMAGE"; then
-      echo "halogen-flash: pull failed, tag already in local storage (mutable tag: not necessarily current)" >&2
-      exit 0
     fi
 
-    echo "halogen-flash: pull failed and $HALOGEN_IMAGE is not available locally" >&2
-    exit 1
+    # Publish the pinned bytes under the constant tag the role units run. Tag
+    # the image ID rather than the reference so a digest-pinned `image` needs no
+    # special handling here.
+    # No `set -e` in this script (a failed pull is handled, not fatal), so both
+    # of these are checked explicitly: an empty id would otherwise reach
+    # `podman tag` as an empty argument and the tag compare would report a bogus
+    # change, restarting the server for nothing.
+    pinnedId=""
+    if podman image exists "$HALOGEN_IMAGE"; then
+      pinnedId="$(podman image inspect --format '{{.Id}}' "$HALOGEN_IMAGE")"
+    fi
+    if [ -z "$pinnedId" ]; then
+      echo "halogen-flash: $HALOGEN_IMAGE is not in local storage; cannot publish $HALOGEN_LOCAL_IMAGE" >&2
+      exit 1
+    fi
+    previousId=""
+    if podman image exists "$HALOGEN_LOCAL_IMAGE"; then
+      previousId="$(podman image inspect --format '{{.Id}}' "$HALOGEN_LOCAL_IMAGE")"
+    fi
+    if ! podman tag "$pinnedId" "$HALOGEN_LOCAL_IMAGE"; then
+      echo "halogen-flash: could not tag $pinnedId as $HALOGEN_LOCAL_IMAGE" >&2
+      exit 1
+    fi
+
+    if [ "$previousId" = "$pinnedId" ]; then
+      echo "halogen-flash: $HALOGEN_LOCAL_IMAGE already names $HALOGEN_IMAGE; server left alone"
+      exit 0
+    fi
+    echo "halogen-flash: $HALOGEN_LOCAL_IMAGE -> $HALOGEN_IMAGE"
+
+    if [ -n "$restartUnits" ]; then
+      # try-restart: never START a server that is down (on a boot the role unit
+      # is still queued behind this one, and it will run `localImage` itself).
+      # --no-block: this unit can be started from inside the switch transaction,
+      # where the role unit may already carry a queued job; blocking here would
+      # wait on a job the same transaction is trying to run. The outcome is not
+      # assumed — the role unit's own Restart=on-failure and the host health
+      # gate see a load that never comes up.
+      echo "halogen-flash: restarting $restartUnits to load the new image"
+      "$systemctl" try-restart --no-block $restartUnits || {
+        echo "halogen-flash: restart of $restartUnits failed" >&2
+        exit 1
+      }
+    fi
   '';
 
   mkRoleUnit = roleName: {
@@ -574,7 +682,7 @@ let
       ExecStart =
         let
           argv = roleArgs roleName ++ [
-            cfg.image
+            runImage
             roleName
           ];
         in
@@ -637,8 +745,11 @@ in
         rather than whatever a mutable tag last pointed at. The bump script
         in this repo writes the pinned form for you.
 
-        Without `pull.enable`, the image is used as-is and never fetched:
-        bump this option, `podman pull` it as `user`, then restart.
+        With `pull.enable`, this reference is only ever named by the pull
+        unit; the role units run a constant local tag instead, so bumping it
+        does not restart the server. Without `pull.enable`, the image is used
+        as-is in the role units and never fetched: bump this option,
+        `podman pull` it as `user`, then restart.
       '';
     };
 
@@ -652,9 +763,23 @@ in
         enable = false;
       };
       description = ''
-        When enabled, `halogen-flash-pull.service` runs before the role
-        units and pulls `image` as `user` — which matters for rootless
-        setups, where a root `podman pull` would land in the wrong store.
+        When enabled, `halogen-flash-pull.service` pulls `image`, publishes it
+        under the constant local tag the role units run
+        (`localhost/halogen-flash-server:pinned`), and restarts them only if
+        that tag actually moved. The role units therefore never name the
+        reviewed digest, so an image bump does not rewrite them and
+        switch-to-configuration does not restart the server: the pull happens
+        while the old container keeps serving, and the outage is the weight
+        load only. Without this the digest lands in the role unit's ExecStart,
+        which puts a multi-GB download inside the restart.
+
+        The unit runs as root and drops to `user` for podman itself — rootless
+        podman stores images per user, so a root pull would land in the wrong
+        store, while the restart needs root. Because it can be started from
+        inside the switch transaction, the restart is `try-restart --no-block`
+        (never starts a server that is down, never waits on a job the same
+        transaction is running); the role unit's own `Restart=on-failure` and
+        the host health gate see a load that never comes up.
 
         The unit retries three times, and still succeeds if the pull fails
         while the exact artifact is already in local storage, so a reboot
@@ -968,12 +1093,20 @@ in
         serviceConfig = {
           Type = "oneshot";
           RemainAfterExit = true;
-          # Same user as the role units: rootless podman stores the image
-          # per-user, so pulling as anyone else is useless here.
-          User = cfg.user;
+          # root, not cfg.user: the script drops to the service user for podman
+          # itself (rootless storage is per-user) and needs root for the
+          # try-restart that moves the server onto the freshly tagged image.
+          # Same split as halogen-flash-weights, for the same reason.
+          User = "root";
+          # unitEnvironment carries the service user's HOME/XDG_RUNTIME_DIR, and
+          # HALOGEN_SERVICE_USER names them, so the drop to that user is visible
+          # in the unit rather than buried in the script body. Then
+          # tests/test-unit-invariance.sh can pin it without a build.
           Environment = unitEnvironment ++ [
             "HALOGEN_IMAGE=${cfg.image}"
             "HALOGEN_DIGEST=${imageParts.digest}"
+            "HALOGEN_LOCAL_IMAGE=${localImage}"
+            "HALOGEN_SERVICE_USER=${cfg.user}"
           ];
           ExecStart = "${pkgs.writeShellScript "halogen-flash-pull" pullScript}";
           # The image is the engine + front-end only (a few GiB); the

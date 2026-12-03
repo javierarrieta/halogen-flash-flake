@@ -17,8 +17,14 @@
 {
   rev,
   mode ? "all",
+  # All optional so the revision checks keep evaluating the module exactly as a
+  # host that sets none of them would.
+  image ? null,
+  pull ? null,
+  user ? null,
 }:
 let
+  lib = import (toString <nixpkgs> + "/lib");
   mod = import ../nixos/module.nix;
   ev = import (toString <nixpkgs> + "/nixos/lib/eval-config.nix") {
     system = "x86_64-linux";
@@ -30,9 +36,17 @@ let
           mode = mode;
           download.enable = true;
           download.revision = rev;
-        };
+        } // (if image != null then { inherit image; } else { }) // (
+          if pull != null then { pull.enable = pull; } else { }
+        ) // (if user != null then { inherit user; } else { });
       }
-    ];
+    ]
+    # A declared uid on purpose. With none, `config.users.users.<u>.uid` is null
+    # and the module renders XDG_RUNTIME_DIR=/run/user/ — root's directory, which
+    # rootless podman cannot use (llm01's own notes record that trap). Hosts pin a
+    # real id (llm01: 27002), so the harness does too, and the caller asserts
+    # digits rather than a bare prefix.
+    ++ lib.optional (user != null) { users.users.${user}.uid = 27002; };
   };
 
   # Every key of a section, sorted, one `prefix_KEY=value` line each.
@@ -86,7 +100,10 @@ let
 in
 ''
   ### MODE=${mode}
+  PINNED_IMAGE=${ev.config.services.halogenFlash.image}
+  RUN_IMAGE=${if ev.config.services.halogenFlash.pull.enable then "local" else "pinned"}
   ${dumpUnit "halogen-flash-weights"}
+  ${dumpUnit "halogen-flash-pull"}
   ### PATH halogen-flash-weights
   PATH_description=${pathUnit.description or ""}
   PATH_wantedBy=${builtins.toString (pathUnit.wantedBy or [ ])}
