@@ -1,6 +1,13 @@
 # halogen-flash-flake
 
-NixOS deployment module for [peonist-ai/halogen-flash-server](https://github.com/peonist-ai/halogen-flash-server) — the ROCm inference server for Qwen3.8-Flash-Next on AMD Strix Halo, run as a managed Podman container via systemd.
+NixOS deployment module for [peonist-ai/halogen-flash-server](https://github.com/peonist-ai/halogen-flash-server) — the ROCm inference server for Qwen models on AMD Strix Halo, run as a managed Podman container via systemd.
+
+Built-in model profiles:
+
+| profile | HuggingFace repo | cache suffix | notes |
+|---|---|---|---|
+| `qwen3` (default) | `peonist-ai/halogen-qwen3.8-flash-next` | none | Qwen3.8-Flash-Next; skips unused `w4b`/`ht43` checkpoints; KV pool settings included |
+| `qwen4` | `peonist-ai/halogen-qwen4-35b-a3b-ht4` | `-qwen4` | Qwen4-35B-A3B-HT4 (~41 GiB weights) |
 
 Design goals (deliberately conservative):
 
@@ -24,14 +31,15 @@ imports = [ halogen-flash.nixosModules.default ];
 
 services.halogenFlash = {
   enable = true;
-  mode = "all";                          # or "split" — see below
-  modelsDir = "/opt/llm/halogen/models"; # ~130 GiB headroom on a big volume
-  download.enable = true;                # hf download as ExecStartPre (idempotent)
-  image = "ghcr.io/peonist-ai/halogen-flash-server:0.6.3";
+  profile = "qwen3";                   # or "qwen4" — change this to toggle models
+  mode = "all";                        # or "split" — see below
+  modelsDir = "/opt/llm/halogen/models"; # qwen4 appends "-qwen4"
+  download.enable = true;               # weights fetched on the host, not in the container
+  pull.enable = true;                   # pull the digest-pinned image before start
 };
 ```
 
-Then `nixos-rebuild switch`. The **first start takes hours** (~118 GiB weight transfer, resumable); the OpenAI-compatible endpoint is at `http://<host>:8731/v1`, `/health` reports both versions and supported features.
+Then `nixos-rebuild switch`. The **first start of a profile takes hours** (Qwen3.8 ~118 GiB, Qwen4 ~41 GiB, resumable); the OpenAI-compatible endpoint is at `http://<host>:8731/v1`, `/health` reports both versions and supported features. Changing `profile` switches the unit to the selected profile; the old profile's weight tree stays on disk under its own cache directory.
 
 ### Modes
 
@@ -42,14 +50,15 @@ Then `nixos-rebuild switch`. The **first start takes hours** (~118 GiB weight tr
 
 ### Options (`services.halogenFlash.*`)
 
-- `image` — full reference, used as-is (bump + `podman pull` to upgrade; with a non-root `user`, pull **as that user** — see below).
+- `profile` — built-in model profile (`qwen3` default, or `qwen4`). Selects `download.repo`, `download.revision`, `download.exclude`, profile `environment` defaults, and the `modelsDir` cache suffix. Explicit host settings still override profile defaults.
+- `image` — full reference, used as-is; defaults to the digest-pinned `0.23.6` release (bump + `podman pull` to upgrade; with a non-root `user`, pull **as that user** — see below).
 - `user` — systemd `User=` for units (default `root`). Non-root means **rootless podman**: the container process runs as that uid and the image lives in that user's own storage (`podmanHome`), so it must be pulled by them — a root `podman pull` does not help. The user needs `video`/`render` group access for `/dev/kfd` + `/dev/dri`; the module handles linger, subuid/subgid allocation and ownership of `modelsDir`/`podmanHome` (tmpfiles).
 - `podmanHome` — `$HOME` for the unit in rootless mode (default `/var/lib/halogen`): the user's podman storage (image layers — reserve tens of GiB) and stray state. Put it on a big volume; unused for root runs.
 - `port` / `enginePort` — 8731 / 8730.
-- `modelsDir` — where the checkpoint, quality sidecar and `tokenizer/` live.
-- `download.{enable,repo}` — host-side weight fetch before each start (default repo `peonist-ai/halogen-qwen3.8-flash-next`).
-- `enableVision` — sets `HALOGEN_VISION_TOWER=1` (vision sidecar must be in `modelsDir`).
-- `environment` — extra `HALOGEN_*` overrides. Do **not** mirror shipped defaults here: when the image changes, a stale override silently wins (upstream's own words on their compose file). See upstream `docs/FLAGS.md`.
+- `modelsDir` — base directory where the checkpoint, quality sidecar and `tokenizer/` live. The active profile may append its cache suffix (`qwen4` appends `-qwen4` so both weight trees can coexist).
+- `download.{enable,repo,revision,exclude}` — host-side weight fetch before each start. Repo/revision/exclude default from `profile`.
+- `enableVision` — sets `HALOGEN_VISION_TOWER=1` (vision sidecar must be in the effective `modelsDir`).
+- `environment` — extra `HALOGEN_*` overrides, merged over the active profile's `environment` defaults. Do **not** mirror shipped defaults here: when the image changes, a stale override silently wins (upstream's own words on their compose file). See upstream `docs/FLAGS.md`.
 - `extraRunArgs` — raw `podman run` pass-through, appended last.
 
 ### Operations
@@ -88,6 +97,6 @@ Failure signatures seen in the wild, all fixed in this module but useful to reco
 
 Caveats:
 
-- **GTT memory is host-wide.** On Strix Halo the iGPU and CPU share one pool (~128 GiB). This server needs ~115 GiB of weights resident, so it is mutually exclusive with anything else living in GTT (e.g. a multi-model `llama-cpp-server` preset) — run one or the other at a time.
+- **GTT memory is host-wide.** On Strix Halo the iGPU and CPU share one pool (~128 GiB). This server needs most of that for the active checkpoint, so it is mutually exclusive with anything else living in GTT (e.g. a multi-model `llama-cpp-server` preset) — run one or the other at a time. Only one Halogen profile is instantiated, so port 8731 and GTT are never shared between profiles.
 - There is no systemd-level health gating; if the engine wedges (`podman ps`, `/health`), restart the unit. Upstream ships an in-container `halogen-healthcheck` that only their compose topology uses.
 - Podman storage depends on `user`: the root system store (default, matching upstream's docker-compose), or the unit user's own rootless store under `podmanHome` — unrelated to any other user/rootless podman setup on the same host.

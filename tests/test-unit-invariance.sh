@@ -186,4 +186,47 @@ for mode in all split; do
   done
 done
 
+# 16. Built-in model profiles: selecting a profile must carry its weights
+#     identity, cache suffix, and environment defaults without host overrides.
+render_profile() {
+  nix-instantiate --eval --raw \
+    --expr "import ./tests/profile-render.nix { profile = \"$1\"; }" 2>/dev/null
+}
+expect_profile_line() {
+  local label="$1" out="$2" line="$3"
+  if printf '%s\n' "$out" | grep -qxF "$line"; then
+    ok "$label: $line"
+  else
+    fail "$label: missing '$line'"
+  fi
+}
+
+P3="$(render_profile qwen3)"
+P4="$(render_profile qwen4)"
+if [ -z "$P3" ] || [ -z "$P4" ]; then
+  fail "profile render failed"
+else
+  expect_profile_line qwen3 "$P3" "REPO=peonist-ai/halogen-qwen3.8-flash-next"
+  expect_profile_line qwen3 "$P3" "REVISION=3842e1096091b74d1e62c1651bc6cf88dd6e063b"
+  expect_profile_line qwen3 "$P3" "EXCLUDE=qwen38-flash-next-w4b*,qwen38-flash-next-ht43*"
+  expect_profile_line qwen3 "$P3" "IMAGE=ghcr.io/peonist-ai/halogen-flash-server:0.23.6@sha256:983091a58b0f25682ee8d2cea63addfdd5469c5c0dba62723a108a51a0a1bd54"
+  expect_profile_line qwen3 "$P3" "MOUNTS_QWEN3=true"
+  expect_profile_line qwen3 "$P3" "MOUNTS_QWEN4=false"
+  expect_profile_line qwen3 "$P3" "KV_POOL=true"
+  expect_profile_line qwen3 "$P3" "CACHE_BRANCHES=true"
+  expect_profile_line qwen3 "$P3" "VISION=true"
+  expect_profile_line qwen3 "$P3" "WEIGHTS_QWEN4=false"
+
+  expect_profile_line qwen4 "$P4" "REPO=peonist-ai/halogen-qwen4-35b-a3b-ht4"
+  expect_profile_line qwen4 "$P4" "REVISION=fd1c9c83f45e645564ea18b8c151ad33f199d89d"
+  expect_profile_line qwen4 "$P4" "EXCLUDE="
+  expect_profile_line qwen4 "$P4" "IMAGE=ghcr.io/peonist-ai/halogen-flash-server:0.23.6@sha256:983091a58b0f25682ee8d2cea63addfdd5469c5c0dba62723a108a51a0a1bd54"
+  expect_profile_line qwen4 "$P4" "MOUNTS_QWEN3=false"
+  expect_profile_line qwen4 "$P4" "MOUNTS_QWEN4=true"
+  expect_profile_line qwen4 "$P4" "KV_POOL=false"
+  expect_profile_line qwen4 "$P4" "CACHE_BRANCHES=false"
+  expect_profile_line qwen4 "$P4" "VISION=true"
+  expect_profile_line qwen4 "$P4" "WEIGHTS_QWEN4=true"
+fi
+
 exit "$status"

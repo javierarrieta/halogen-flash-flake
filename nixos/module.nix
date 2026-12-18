@@ -94,6 +94,44 @@ let
   # reports the upstream sha.
   defaultWeightsRevision = "3842e1096091b74d1e62c1651bc6cf88dd6e063b";
 
+  # Built-in model profiles. Each profile carries the model-specific weights
+  # identity (repo, revision, excluded checkpoints), a model cache suffix so two
+  # profiles never share weights, and any profile-level runtime defaults. Host
+  # settings (`download.*`, `environment`, `modelsDir`) still override these.
+  profiles = {
+    qwen3 = {
+      label = "Qwen3.8-Flash-Next";
+      repo = defaultRepo;
+      revision = defaultWeightsRevision;
+      exclude = [
+        "qwen38-flash-next-w4b*"
+        "qwen38-flash-next-ht43*"
+      ];
+      modelsDirSuffix = "";
+      environment = {
+        HALOGEN_KV_POOL_POSITIONS = "786432";
+        HALOGEN_CACHE_BRANCHES = "3";
+      };
+    };
+    qwen4 = {
+      label = "Qwen4-35B-A3B-HT4";
+      repo = "peonist-ai/halogen-qwen4-35b-a3b-ht4";
+      revision = "fd1c9c83f45e645564ea18b8c151ad33f199d89d";
+      exclude = [ ];
+      modelsDirSuffix = "-qwen4";
+      environment = { };
+    };
+  };
+
+  activeProfile = profiles.${cfg.profile};
+
+  # Effective cache path. qwen3 keeps modelsDir unchanged; qwen4 appends its
+  # suffix so the two weight trees can coexist on the same volume.
+  activeModelsDir = "${cfg.modelsDir}${activeProfile.modelsDirSuffix}";
+
+  # Profile defaults are always active; explicit host environment keys win.
+  effectiveEnvironment = activeProfile.environment // cfg.environment;
+
   # Rootless runs need the setuid newuidmap/newgidmap: plain pkgs.podman
   # bundles crun/passt/etc. next to its binary, but the uid-mapping helpers
   # must be the system's setuid wrappers. virtualisation.podman.package is
@@ -106,15 +144,15 @@ let
   # and keep the pre-versioning behaviour byte-for-byte.
   versionedActive = cfg.download.enable && cfg.download.toVersionedDir;
 
-  versionsDir = "${cfg.modelsDir}/versions";
-  currentLink = "${cfg.modelsDir}/current";
+  versionsDir = "${activeModelsDir}/versions";
+  currentLink = "${activeModelsDir}/current";
   targetRevision =
-    if cfg.download.revision != "" then cfg.download.revision else defaultWeightsRevision;
+    if cfg.download.revision != "" then cfg.download.revision else activeProfile.revision;
 
   # What the container actually mounts as /models. Constant under the
   # versioned layout (that constancy is the whole point); the raw base dir
   # otherwise.
-  mountSource = if versionedActive then currentLink else cfg.modelsDir;
+  mountSource = if versionedActive then currentLink else activeModelsDir;
 
   # Units that read the weights tree, and therefore have to be restarted when
   # the symlink flips. Names are spelled out rather than derived from mkRoleUnit
@@ -135,7 +173,7 @@ let
   weightsSyncScript = pkgs.writeShellScript "halogen-weights-sync" ''
     set -eu
 
-    modelsDir=${cfg.modelsDir}
+    modelsDir=${activeModelsDir}
     versionsDir=${versionsDir}
     currentLink=${currentLink}
     repo=${cfg.download.repo}
@@ -326,9 +364,9 @@ let
       let
         revArg = lib.optionalString (cfg.download.revision != "") " --revision '${cfg.download.revision}'";
       in
-      "${pkgs.python3Packages.huggingface-hub}/bin/hf download ${cfg.download.repo}${revArg} --local-dir '${cfg.modelsDir}'"
+      "${pkgs.python3Packages.huggingface-hub}/bin/hf download ${cfg.download.repo}${revArg} --local-dir '${activeModelsDir}'"
     else
-      "${pkgs.coreutils}/bin/test -d '${cfg.modelsDir}'";
+      "${pkgs.coreutils}/bin/test -d '${activeModelsDir}'";
 
   roleArgs =
     roleName:
@@ -343,7 +381,7 @@ let
           # (`${mountSource}/...`) does not exist inside the container namespace.
           HALOGEN_VISION_TOWER = "1";
         })
-        // cfg.environment;
+        // effectiveEnvironment;
     in
     [
       "--name"
@@ -441,7 +479,7 @@ let
   # (its storage lives under it) and XDG_RUNTIME_DIR (systemd sets neither
   # for system units with User=); root runs need neither.
   unitEnvironment = [
-    "HF_HOME=${cfg.modelsDir}/.cache"
+    "HF_HOME=${activeModelsDir}/.cache"
   ]
   ++ lib.optionals (cfg.user != "root") [
     "HOME=${cfg.podmanHome}"
@@ -582,7 +620,30 @@ let
 in
 {
   options.services.halogenFlash = {
-    enable = lib.mkEnableOption "halogen-flash-server, the ROCm inference server for Qwen3.8-Flash-Next on AMD Strix Halo";
+    enable = lib.mkEnableOption "halogen-flash-server, the ROCm inference server for Qwen models on AMD Strix Halo";
+
+    profile = lib.mkOption {
+      type = lib.types.enum (builtins.attrNames profiles);
+      default = "qwen3";
+      description = ''
+        Built-in model profile. Selects the model weights identity
+        (`download.repo`, `download.revision`, `download.exclude`), the
+        profile's `environment` defaults, and the cache suffix appended to
+        `modelsDir` (qwen3: unchanged; qwen4: `-qwen4`).
+
+        Available profiles:
+        ${lib.concatMapStrings (
+          name:
+          "\n  `${name}` — ${profiles.${name}.label}: ${profiles.${name}.repo} @ ${profiles.${name}.revision}; cache suffix `${
+            profiles.${name}.modelsDirSuffix
+          }`"
+        ) (builtins.attrNames profiles)}
+
+        Explicit `download.*`, `environment`, and `modelsDir` settings still
+        override the profile defaults. Only one profile is instantiated at a
+        time, so port and GPU memory ownership stay exclusive.
+      '';
+    };
 
     user = lib.mkOption {
       type = lib.types.str;
@@ -621,7 +682,7 @@ in
 
     image = lib.mkOption {
       type = lib.types.str;
-      default = "ghcr.io/peonist-ai/halogen-flash-server:0.23.4@sha256:2a239d9f167f7e00a8de62c1b05065e11d2b98f41277b990756482cde08136d1";
+      default = "ghcr.io/peonist-ai/halogen-flash-server:0.23.6@sha256:983091a58b0f25682ee8d2cea63addfdd5469c5c0dba62723a108a51a0a1bd54";
       description = ''
         Full container-image reference for the release build. Both units in
         split mode run this one reference on purpose: an API older than the
@@ -703,11 +764,14 @@ in
       default = "/var/lib/halogen/models";
       example = "/opt/llm/halogen/models";
       description = ''
-        Base directory for the weights. With `download.toVersionedDir` (the
-        default) it holds `versions/<revision>/` plus a `current` symlink,
-        and the container mounts `current` as /models — so this path stays
-        constant across weight bumps. Needs ~2x the weight size of headroom
-        on a big volume during a bump (on llm01 that is /opt/llm).
+        Base directory for the weights. The active profile may append a cache
+        suffix so profiles do not share files: qwen3 leaves this path unchanged,
+        qwen4 appends `-qwen4` (so `/opt/llm/models/halogen` becomes
+        `/opt/llm/models/halogen-qwen4`). With `download.toVersionedDir` (the
+        default) the effective directory holds `versions/<revision>/` plus a
+        `current` symlink, and the container mounts `current` as /models — so
+        this path stays constant across weight bumps. Needs ~2x the weight size
+        of headroom on a big volume during a bump (on llm01 that is /opt/llm).
 
         With versioning off it is the weight tree itself, exactly as
         `hf download <repo> --local-dir` writes it.
@@ -720,17 +784,17 @@ in
           options.enable = lib.mkEnableOption "fetching the weights with huggingface-hub";
           options.repo = lib.mkOption {
             type = lib.types.str;
-            default = defaultRepo;
-            description = "HuggingFace repo id: ~115 GiB checkpoint, quality sidecar and tokenizer.";
+            default = activeProfile.repo;
+            description = "HuggingFace repo id: checkpoint, quality sidecar and tokenizer.";
           };
           options.revision = lib.mkOption {
             type = lib.types.str;
-            default = defaultWeightsRevision;
+            default = activeProfile.revision;
             example = "cd24312f5c5e671659f538ed1f489120c658901f";
             description = ''
-              HuggingFace commit sha to pin the weights to. Defaults to
-              `defaultWeightsRevision` above so the weights are as immutable as
-              the image. Setting it to "" means the repo's default branch,
+              HuggingFace commit sha to pin the weights to. Defaults to the
+              active profile's pinned revision so the weights are as immutable
+              as the image. Setting it to "" means the repo's default branch,
               which floats: an upstream push would swap the model underneath a
               digest-pinned image with no review and no rollback path, and may
               not even match what that image expects.
@@ -766,20 +830,10 @@ in
           };
           options.exclude = lib.mkOption {
             type = lib.types.listOf lib.types.str;
-            # Default matches `defaultRepo`'s unused checkpoints, so a weights
-            # bump fits the ~330 GiB volume without pulling the whole 286 GiB
-            # repo. Measured at aec9e43: these skip 173.9 GiB (w4b.hgn 115.5,
-            # ht43.hgn 53.7, w4b.overlay 2.4, w4b.overlay-speed 2.3) and keep
-            # the 112.1 GiB the engine needs (v2 + ngram + mtp + vision +
-            # tokenizer). This is a curated DENYLIST, not a required-only
-            # filter: on a weights bump, re-check the repo tree and extend it
-            # if the new revision adds another large unused checkpoint. Override
-            # per host (or set [ ] to fetch everything) if you want a different
-            # set; the patterns are harmless against a non-matching repo.
-            default = [
-              "qwen38-flash-next-w4b*"
-              "qwen38-flash-next-ht43*"
-            ];
+            # Default comes from the active profile. qwen3 skips its unused
+            # w4b/ht43 checkpoints; qwen4 currently fetches everything. Override
+            # per host if a profile needs a different set.
+            default = activeProfile.exclude;
             description = ''
               Glob patterns passed to `hf download --exclude`, naming files in the
               weights repo that must never be fetched. Patterns apply against file
@@ -793,9 +847,10 @@ in
       );
       default = {
         enable = false;
-        repo = defaultRepo;
-        revision = defaultWeightsRevision;
+        repo = activeProfile.repo;
+        revision = activeProfile.revision;
         toVersionedDir = true;
+        exclude = activeProfile.exclude;
       };
       description = ''
         When enabled, the weights are fetched with `hf download <repo>
@@ -858,9 +913,11 @@ in
       type = lib.types.attrsOf lib.types.str;
       default = { };
       description = ''
-        Extra HALOGEN_* variables passed with -e. See the upstream docs/FLAGS.md
-        for what each one costs; do not copy shipped defaults here (a stale
-        override silently wins once the image changes).
+        Extra HALOGEN_* variables passed with -e. The active profile's
+        `environment` defaults are merged in first; keys set here override them.
+        See the upstream docs/FLAGS.md for what each one costs; do not copy
+        shipped defaults here (a stale override silently wins once the image
+        changes).
       '';
     };
 
@@ -920,7 +977,7 @@ in
           User = "root";
           # Same hub cache location the role units use, under the BASE dir
           # so pruning a version never throws away resumable metadata.
-          Environment = [ "HF_HOME=${cfg.modelsDir}/.cache" ];
+          Environment = [ "HF_HOME=${activeModelsDir}/.cache" ];
           ExecStart = weightsSyncScript;
           # A revision bump is a fresh ~112 GiB transfer.
           TimeoutStartSec = "2d";
@@ -1050,8 +1107,8 @@ in
         "d ${cfg.podmanHome} 0750 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
         # The base dir has to exist before the sync unit runs as root, and
         # Z keeps a pre-fetched tree readable by the service user.
-        "d ${cfg.modelsDir} 0755 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
-        "Z ${cfg.modelsDir} 0755 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
+        "d ${activeModelsDir} 0755 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
+        "Z ${activeModelsDir} 0755 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
       ];
     })
   ]);
