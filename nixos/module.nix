@@ -12,12 +12,13 @@
 # and a deployed server makes no outbound connections.
 #
 # Versioned weights layout (the default, `download.toVersionedDir = true`).
-# `modelsDir` is the BASE directory; the active model profile appends its
-# cache suffix (`qwen3.8-flash-next`: none, `qwen4-35b-a3b-ht4`:
-# `-qwen4-35b-a3b-ht4`). The effective directory — not the tree the server
-# reads — holds:
+# `modelsDir` is the EFFECTIVE weights directory. Its default is
+# `/var/lib/halogen/models` for `qwen38-flash-next` and
+# `/var/lib/halogen/models-<profile>` for every other profile; setting
+# `modelsDir` explicitly uses that exact path (trailing slash normalized).
+# The directory holds:
 #
-#   <effective modelsDir>/
+#   <modelsDir>/
 #   ├── .cache/                     hf metadata (survives version pruning)
 #   ├── versions/
 #   │   ├── e053f488.../            one weight tree per revision
@@ -86,54 +87,21 @@
 let
   cfg = config.services.halogenFlash;
 
-  defaultRepo = "peonist-ai/halogen-qwen3.8-flash-next";
+  # Built-in model profiles are structured data so the bump tooling and the
+  # module read the same source instead of grepping Nix source. Consumers can
+  # add or override profiles through `services.halogenFlash.profiles`.
+  builtInProfiles = builtins.fromJSON (builtins.readFile ./profiles.json);
+  defaultModelProfile = "qwen38-flash-next";
 
-  # The weights are pinned here, next to the image pin below, because they are
-  # a matched pair: this server version is only known-good with this model
-  # version. flake.lock freezes this source tree, so the string is transitively
-  # pinned exactly like the image digest is -- neither artifact's bytes live in
-  # the Nix store, the lock freezes the text that names them. Bump deliberately:
-  # a new revision makes the next sync fetch ~118 GiB. scripts/bump-image.sh
-  # reports the upstream sha.
-  defaultWeightsRevision = "3842e1096091b74d1e62c1651bc6cf88dd6e063b";
+  allProfiles = cfg.profiles;
+  activeProfile =
+    if allProfiles ? ${cfg.modelProfile} then
+      allProfiles.${cfg.modelProfile}
+    else
+      allProfiles.${defaultModelProfile};
 
-  # Built-in model profiles. Each model profile carries the model-specific
-  # weights identity (repo, revision, excluded checkpoints), a model cache
-  # suffix so two profiles never share weights, and any profile-level runtime
-  # defaults. Host `download.*` and `environment` settings override model
-  # profile defaults; `modelsDir` supplies the base directory, and the active
-  # model profile's suffix is always appended to it.
-  profiles = {
-    "qwen3.8-flash-next" = {
-      label = "Qwen3.8-Flash-Next";
-      repo = defaultRepo;
-      revision = defaultWeightsRevision;
-      exclude = [
-        "qwen38-flash-next-w4b*"
-        "qwen38-flash-next-ht43*"
-      ];
-      modelsDirSuffix = "";
-      environment = {
-        HALOGEN_KV_POOL_POSITIONS = "786432";
-        HALOGEN_CACHE_BRANCHES = "3";
-      };
-    };
-    "qwen4-35b-a3b-ht4" = {
-      label = "Qwen4-35B-A3B-HT4";
-      repo = "peonist-ai/halogen-qwen4-35b-a3b-ht4";
-      revision = "fd1c9c83f45e645564ea18b8c151ad33f199d89d";
-      exclude = [ ];
-      modelsDirSuffix = "-qwen4-35b-a3b-ht4";
-      environment = { };
-    };
-  };
-
-  activeProfile = profiles.${cfg.modelProfile};
-
-  # Effective cache path. qwen3.8-flash-next keeps modelsDir unchanged;
-  # qwen4-35b-a3b-ht4 appends its suffix so the two weight trees can coexist
-  # on the same volume.
-  activeModelsDir = "${cfg.modelsDir}${activeProfile.modelsDirSuffix}";
+  # The option is the effective directory; derived paths use it directly.
+  modelsDir = cfg.modelsDir;
 
   # Profile defaults are always active; explicit host environment keys win.
   effectiveEnvironment = activeProfile.environment // cfg.environment;
@@ -150,15 +118,15 @@ let
   # and keep the pre-versioning behaviour byte-for-byte.
   versionedActive = cfg.download.enable && cfg.download.toVersionedDir;
 
-  versionsDir = "${activeModelsDir}/versions";
-  currentLink = "${activeModelsDir}/current";
+  versionsDir = "${modelsDir}/versions";
+  currentLink = "${modelsDir}/current";
   targetRevision =
     if cfg.download.revision != "" then cfg.download.revision else activeProfile.revision;
 
   # What the container actually mounts as /models. Constant under the
   # versioned layout (that constancy is the whole point); the raw base dir
   # otherwise.
-  mountSource = if versionedActive then currentLink else activeModelsDir;
+  mountSource = if versionedActive then currentLink else modelsDir;
 
   # Units that read the weights tree, and therefore have to be restarted when
   # the symlink flips. Names are spelled out rather than derived from mkRoleUnit
@@ -179,7 +147,7 @@ let
   weightsSyncScript = pkgs.writeShellScript "halogen-weights-sync" ''
     set -eu
 
-    modelsDir=${activeModelsDir}
+    modelsDir=${modelsDir}
     versionsDir=${versionsDir}
     currentLink=${currentLink}
     repo=${cfg.download.repo}
@@ -370,9 +338,9 @@ let
       let
         revArg = lib.optionalString (cfg.download.revision != "") " --revision '${cfg.download.revision}'";
       in
-      "${pkgs.python3Packages.huggingface-hub}/bin/hf download ${cfg.download.repo}${revArg} --local-dir '${activeModelsDir}'"
+      "${pkgs.python3Packages.huggingface-hub}/bin/hf download ${cfg.download.repo}${revArg} --local-dir '${modelsDir}'"
     else
-      "${pkgs.coreutils}/bin/test -d '${activeModelsDir}'";
+      "${pkgs.coreutils}/bin/test -d '${modelsDir}'";
 
   roleArgs =
     roleName:
@@ -485,7 +453,7 @@ let
   # (its storage lives under it) and XDG_RUNTIME_DIR (systemd sets neither
   # for system units with User=); root runs need neither.
   unitEnvironment = [
-    "HF_HOME=${activeModelsDir}/.cache"
+    "HF_HOME=${modelsDir}/.cache"
   ]
   ++ lib.optionals (cfg.user != "root") [
     "HOME=${cfg.podmanHome}"
@@ -628,28 +596,66 @@ in
   options.services.halogenFlash = {
     enable = lib.mkEnableOption "halogen-flash-server, the ROCm inference server for Qwen models on AMD Strix Halo";
 
-    modelProfile = lib.mkOption {
-      type = lib.types.enum (builtins.attrNames profiles);
-      default = "qwen3.8-flash-next";
+    profiles = lib.mkOption {
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options = {
+            label = lib.mkOption {
+              type = lib.types.str;
+              default = "";
+              description = "Human-readable profile label for option documentation.";
+            };
+            repo = lib.mkOption {
+              type = lib.types.str;
+              description = "HuggingFace repo id: checkpoint, quality sidecar and tokenizer.";
+            };
+            revision = lib.mkOption {
+              type = lib.types.str;
+              description = "Pinned HuggingFace commit sha for this profile.";
+            };
+            exclude = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [ ];
+              description = "Glob patterns passed to `hf download --exclude`.";
+            };
+            environment = lib.mkOption {
+              type = lib.types.attrsOf lib.types.str;
+              default = { };
+              description = "Runtime environment defaults for this profile.";
+            };
+          };
+        }
+      );
+      default = { };
       description = ''
-        Built-in model profile. Selects the model weights identity
-        (`download.repo`, `download.revision`, `download.exclude`), the model
-        profile's `environment` defaults, and the cache suffix appended to
-        `modelsDir` (`qwen3.8-flash-next`: none; `qwen4-35b-a3b-ht4`:
-        `-qwen4-35b-a3b-ht4`).
+        Model profiles keyed by profile name. Built-in profiles are loaded from
+        `profiles.json`; entries here add new profiles or override individual
+        fields of a built-in. A selected profile supplies defaults for
+        `download.repo`, `download.revision`, `download.exclude`, `environment`,
+        and the default `modelsDir`.
+      '';
+    };
 
-        Available profiles:
+    modelProfile = lib.mkOption {
+      type = lib.types.str;
+      default = defaultModelProfile;
+      description = ''
+        Model profile name from `services.halogenFlash.profiles`. Selects the
+        profile's weights identity (`download.repo`, `download.revision`,
+        `download.exclude`), its `environment` defaults, and the default
+        `modelsDir`.
+
+        Built-in profiles:
         ${lib.concatMapStrings (
           name:
-          "\n  `${name}` — ${profiles.${name}.label}: ${profiles.${name}.repo} @ ${profiles.${name}.revision}; cache suffix `${
-            profiles.${name}.modelsDirSuffix
-          }`"
-        ) (builtins.attrNames profiles)}
+          "\n  `${name}` — ${builtInProfiles.${name}.label}: ${builtInProfiles.${name}.repo} @ ${
+            builtInProfiles.${name}.revision
+          }"
+        ) (builtins.attrNames builtInProfiles)}
 
-        Explicit `download.*`, `environment`, and the base `modelsDir` setting
-        still override the model profile defaults; the active model profile's
-        cache suffix is still appended to `modelsDir`. Only one model profile is
-        instantiated at a time, so port and GPU memory ownership stay exclusive.
+        Explicit `download.*`, `environment`, and `modelsDir` settings override
+        the selected profile's defaults. Only one model profile is instantiated
+        at a time, so port and GPU memory ownership stay exclusive.
       '';
     };
 
@@ -666,7 +672,7 @@ in
         (podmanHome) — it must be pulled BY that user, a root `podman pull`
         does not help. The user needs render/video group access for /dev/kfd
         + /dev/dri; the module handles linger, subuid/subgid range
-        allocation and ownership of the effective modelsDir/podmanHome (tmpfiles).
+        allocation and ownership of modelsDir/podmanHome (tmpfiles).
 
         The weights sync unit always runs as root regardless of this option,
         because it has to restart the server units once a new tree lands.
@@ -770,21 +776,24 @@ in
 
     modelsDir = lib.mkOption {
       type = lib.types.str;
-      default = "/var/lib/halogen/models";
+      default =
+        "/var/lib/halogen/models"
+        + lib.optionalString (cfg.modelProfile != defaultModelProfile) "-${cfg.modelProfile}";
+      apply = d: if d == "/" then "/" else lib.removeSuffix "/" d;
       example = "/opt/llm/halogen/models";
       description = ''
-        Base directory for the weights. The active model profile may append a
-        cache suffix so profiles do not share files: `qwen3.8-flash-next`
-        leaves this path unchanged, `qwen4-35b-a3b-ht4` appends
-        `-qwen4-35b-a3b-ht4` (so `/opt/llm/models/halogen` becomes
-        `/opt/llm/models/halogen-qwen4-35b-a3b-ht4`). With
-        `download.toVersionedDir` (the default) the effective directory holds
+        Effective directory for the weights. By default the default profile
+        (`qwen38-flash-next`) uses `/var/lib/halogen/models` and every other
+        profile uses `/var/lib/halogen/models-<profile>`, so profiles do not
+        share weight trees. Setting `modelsDir` explicitly uses that exact path
+        for the selected profile (a trailing slash is normalized away).
+
+        With `download.toVersionedDir` (the default) this directory holds
         `versions/<revision>/` plus a `current` symlink, and the container
         mounts `current` as /models — so this path stays constant across weight
-        bumps. The effective directory (this path plus the active model profile
-        suffix) is what downloads,
-        ExecStartPre, mounts and tmpfiles all use. Needs ~2x the weight size of
-        headroom on a big volume during a bump (on llm01 that is /opt/llm).
+        bumps. It is what downloads, ExecStartPre, mounts and tmpfiles all use.
+        Needs ~2x the weight size of headroom on a big volume during a bump (on
+        llm01 that is /opt/llm).
 
         With versioning off it is the weight tree itself, exactly as
         `hf download <repo> --local-dir` writes it.
@@ -820,10 +829,9 @@ in
             type = lib.types.bool;
             default = true;
             description = ''
-              Fetch into the active model profile's effective models directory
-              (`modelsDir` plus its cache suffix) under `versions/<revision>/`,
-              and point its `current` sibling at the live revision, instead of
-              pulling straight into the effective directory.
+              Fetch into `modelsDir` under `versions/<revision>/` and point its
+              `current` sibling at the live revision, instead of pulling
+              straight into `modelsDir`.
 
               Because the units mount `current`, a revision bump no longer
               changes the server units at all. The switch writes the revision to
@@ -841,14 +849,13 @@ in
               file (or pointing `current` at the older tree) and letting the
               path unit act.
 
-              Set false for the original behaviour (fetch into the effective
-              models directory in the role unit's ExecStartPre, which blocks
-              startup).
+              Set false for the original behaviour (fetch into `modelsDir` in
+              the role unit's ExecStartPre, which blocks startup).
             '';
           };
           options.exclude = lib.mkOption {
             type = lib.types.listOf lib.types.str;
-            # Default comes from the active model profile. qwen3.8-flash-next
+            # Default comes from the active model profile. qwen38-flash-next
             # skips its unused w4b/ht43 checkpoints; qwen4-35b-a3b-ht4 currently
             # fetches everything. Override per host if a profile needs a
             # different set.
@@ -895,8 +902,7 @@ in
         downstream).
 
         When disabled, provision the directory yourself (`hf download ...
-        --local-dir <effective modelsDir>` by hand) — a plain `test -d` runs
-        instead.
+        --local-dir <modelsDir>` by hand) — a plain `test -d` runs instead.
       '';
     };
 
@@ -936,9 +942,9 @@ in
       description = ''
         Extra HALOGEN_* variables passed with -e. The active model profile's
         `environment` defaults are merged in first; keys set here override them.
-        See the upstream docs/FLAGS.md for what each one costs; do not copy
-        shipped defaults here (a stale override silently wins once the image
-        changes).
+        Profile defaults are for model-specific requirements only: do not copy
+        shipped defaults here, because a stale override silently wins once the
+        image changes. See the upstream docs/FLAGS.md for what each one costs.
       '';
     };
 
@@ -959,6 +965,26 @@ in
   # pool shared with whatever else the iGPU holds (llama-cpp-server), so this
   # and that are mutually exclusive — run one or the other at a time.
   config = lib.mkMerge ([
+    # Built-in profiles are defaults, so a host can add a profile or override a
+    # single field through `services.halogenFlash.profiles` without restating
+    # the rest of the profile.
+    {
+      services.halogenFlash.profiles = lib.mapAttrs (
+        _: profile: lib.mapAttrs (_: value: lib.mkDefault value) profile
+      ) builtInProfiles;
+      assertions = [
+        {
+          assertion = cfg.profiles ? ${cfg.modelProfile};
+          message = "services.halogenFlash.modelProfile: unknown profile `${cfg.modelProfile}`; available: ${lib.concatStringsSep ", " (builtins.attrNames cfg.profiles)}.";
+        }
+        {
+          assertion = builtins.all (name: builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*" name != null) (
+            builtins.attrNames cfg.profiles
+          );
+          message = "services.halogenFlash.profiles: profile names must be safe slugs (letters, digits, ., _, -).";
+        }
+      ];
+    }
     # Explicit unit names (no mapAttrsToList over dynamic keys): keeps the
     # merge plain attrsets, which is what the current NixOS module system
     # handles without trouble.
@@ -998,7 +1024,7 @@ in
           User = "root";
           # Same hub cache location the role units use, under the BASE dir
           # so pruning a version never throws away resumable metadata.
-          Environment = [ "HF_HOME=${activeModelsDir}/.cache" ];
+          Environment = [ "HF_HOME=${modelsDir}/.cache" ];
           ExecStart = weightsSyncScript;
           # A revision bump is a fresh ~112 GiB transfer.
           TimeoutStartSec = "2d";
@@ -1128,8 +1154,8 @@ in
         "d ${cfg.podmanHome} 0750 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
         # The base dir has to exist before the sync unit runs as root, and
         # Z keeps a pre-fetched tree readable by the service user.
-        "d ${activeModelsDir} 0755 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
-        "Z ${activeModelsDir} 0755 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
+        "d ${modelsDir} 0755 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
+        "Z ${modelsDir} 0755 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
       ];
     })
   ]);

@@ -3,9 +3,10 @@
 # for. Tests select root for most cases and a non-root user for rootless paths.
 {
   modelProfile,
-  modelsDir ? "/opt/llm/models/halogen",
+  modelsDir ? null,
   download ? { },
   environment ? { },
+  profiles ? { },
   user ? "root",
 }:
 let
@@ -25,8 +26,8 @@ let
           enable = true;
           inherit
             modelProfile
-            modelsDir
             environment
+            profiles
             user
             ;
           pull.enable = true;
@@ -35,7 +36,8 @@ let
           }
           // download;
           enableVision = true;
-        };
+        }
+        // lib.optionalAttrs (modelsDir != null) { inherit modelsDir; };
       }
       (lib.mkIf (user != "root") {
         users.users.${user} = {
@@ -62,28 +64,23 @@ let
   boolToString = b: if b then "true" else "false";
 in
 ''
+  MODELS_DIR=${h.modelsDir}
   REPO=${h.download.repo}
   REVISION=${h.download.revision}
   TARGET_REVISION=${lib.removeSuffix "\n" targetRevision}
   EXCLUDE=${builtins.concatStringsSep "," h.download.exclude}
   EXCLUDE_COUNT=${toString (builtins.length h.download.exclude)}
-  MOUNTS_QWEN3=${boolToString (lib.hasInfix "${modelsDir}/current:/models:ro" exec)}
-  MOUNTS_QWEN4=${boolToString (lib.hasInfix "${modelsDir}-qwen4-35b-a3b-ht4/current:/models:ro" exec)}
-  PRECHECK_QWEN3=${boolToString (lib.hasInfix "${modelsDir}/current" pre)}
-  PRECHECK_QWEN4=${boolToString (lib.hasInfix "${modelsDir}-qwen4-35b-a3b-ht4/current" pre)}
-  KV_POOL=${boolToString (lib.hasInfix "HALOGEN_KV_POOL_POSITIONS=786432" exec)}
-  CACHE_BRANCHES=${boolToString (lib.hasInfix "HALOGEN_CACHE_BRANCHES=3" exec)}
-  VISION=${boolToString (lib.hasInfix "HALOGEN_VISION_TOWER=1" exec)}
-  WEIGHTS_SYNC_QWEN3=${boolToString (lib.hasInfix "modelsDir=${modelsDir}\n" weights.ExecStart)}
-  WEIGHTS_SYNC_QWEN4=${boolToString (lib.hasInfix "modelsDir=${modelsDir}-qwen4-35b-a3b-ht4\n" weights.ExecStart)}
-  VERSIONS_QWEN3=${boolToString (lib.hasInfix "versionsDir=${modelsDir}/versions\n" weights.ExecStart)}
-  VERSIONS_QWEN4=${boolToString (lib.hasInfix "versionsDir=${modelsDir}-qwen4-35b-a3b-ht4/versions\n" weights.ExecStart)}
-  CURRENT_LINK_QWEN3=${boolToString (lib.hasInfix "currentLink=${modelsDir}/current\n" weights.ExecStart)}
-  CURRENT_LINK_QWEN4=${boolToString (lib.hasInfix "currentLink=${modelsDir}-qwen4-35b-a3b-ht4/current\n" weights.ExecStart)}
-  WEIGHTS_QWEN3=${boolToString (lib.hasInfix "HF_HOME=${modelsDir}/.cache" weightsEnv)}
-  WEIGHTS_QWEN4=${boolToString (lib.hasInfix "HF_HOME=${modelsDir}-qwen4-35b-a3b-ht4/.cache" weightsEnv)}
-  TMPFILES_QWEN3=${boolToString (lib.hasInfix "d ${modelsDir} 0755" tmpfiles)}
-  TMPFILES_QWEN4=${boolToString (lib.hasInfix "d ${modelsDir}-qwen4-35b-a3b-ht4 0755" tmpfiles)}
+  MOUNTS_CURRENT=${boolToString (lib.hasInfix "${h.modelsDir}/current:/models:ro" exec)}
+  PRECHECK_CURRENT=${boolToString (lib.hasInfix "${h.modelsDir}/current" pre)}
+  MOUNTS_TOKENIZER=${boolToString (lib.hasInfix "${h.modelsDir}/current/tokenizer:/tokenizer:ro" exec)}
+  WEIGHTS_SYNC_DIR=${boolToString (lib.hasInfix "modelsDir=${h.modelsDir}\n" weights.ExecStart)}
+  VERSIONS_DIR=${boolToString (lib.hasInfix "versionsDir=${h.modelsDir}/versions\n" weights.ExecStart)}
+  CURRENT_LINK=${boolToString (lib.hasInfix "currentLink=${h.modelsDir}/current\n" weights.ExecStart)}
+  WEIGHTS_ENV=${boolToString (lib.hasInfix "HF_HOME=${h.modelsDir}/.cache" weightsEnv)}
+  TMPFILES_DIR=${boolToString (lib.hasInfix "d ${h.modelsDir} 0755" tmpfiles)}
   RUNTIME_DIR=${boolToString (lib.hasInfix "d /run/user/1000 0700 halogen" tmpfiles)}
+  HAS_KV_POOL=${boolToString (lib.hasInfix "HALOGEN_KV_POOL_POSITIONS=" exec)}
+  HAS_CACHE_BRANCHES=${boolToString (lib.hasInfix "HALOGEN_CACHE_BRANCHES=" exec)}
+  VISION=${boolToString (lib.hasInfix "HALOGEN_VISION_TOWER=1" exec)}
   EXEC_START=${exec}
 ''

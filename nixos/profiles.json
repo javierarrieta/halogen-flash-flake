@@ -1,0 +1,19 @@
+{
+  "qwen38-flash-next": {
+    "label": "Qwen3.8-Flash-Next",
+    "repo": "peonist-ai/halogen-qwen3.8-flash-next",
+    "revision": "3842e1096091b74d1e62c1651bc6cf88dd6e063b",
+    "exclude": [
+      "qwen38-flash-next-w4b*",
+      "qwen38-flash-next-ht43*"
+    ],
+    "environment": {}
+  },
+  "qwen4-35b-a3b-ht4": {
+    "label": "Qwen4-35B-A3B-HT4",
+    "repo": "peonist-ai/halogen-qwen4-35b-a3b-ht4",
+    "revision": "fd1c9c83f45e645564ea18b8c151ad33f199d89d",
+    "exclude": [],
+    "environment": {}
+  }
+}
