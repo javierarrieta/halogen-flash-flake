@@ -2,12 +2,12 @@
 
 NixOS deployment module for [peonist-ai/halogen-flash-server](https://github.com/peonist-ai/halogen-flash-server) — the ROCm inference server for Qwen models on AMD Strix Halo, run as a managed Podman container via systemd.
 
-Built-in model profiles:
+Built-in model profiles (the daily image/weights bump workflow tracks the `qwen3` weights repo and image; `qwen4`'s weights repo and revision are manually pinned):
 
 | profile | HuggingFace repo | cache suffix | notes |
 |---|---|---|---|
 | `qwen3` (default) | `peonist-ai/halogen-qwen3.8-flash-next` | none | Qwen3.8-Flash-Next; skips unused `w4b`/`ht43` checkpoints; KV pool settings included |
-| `qwen4` | `peonist-ai/halogen-qwen4-35b-a3b-ht4` | `-qwen4` | Qwen4-35B-A3B-HT4 (~41 GiB weights) |
+| `qwen4` | `peonist-ai/halogen-qwen4-35b-a3b-ht4` | `-qwen4` | Qwen4-35B-A3B-HT4 (~41 GiB weights); repo/revision manually pinned — daily bump tracks qwen3 |
 
 Design goals (deliberately conservative):
 
@@ -50,13 +50,13 @@ Then `nixos-rebuild switch`. The **first start of a profile takes hours** (Qwen3
 
 ### Options (`services.halogenFlash.*`)
 
-- `profile` — built-in model profile (`qwen3` default, or `qwen4`). Selects `download.repo`, `download.revision`, `download.exclude`, profile `environment` defaults, and the `modelsDir` cache suffix. Explicit host settings still override profile defaults.
+- `profile` — built-in model profile (`qwen3` default, or `qwen4`). Selects `download.repo`, `download.revision`, `download.exclude`, profile `environment` defaults, and the `modelsDir` cache suffix. Explicit `download.*`, `environment`, and base `modelsDir` settings override profile defaults; the active profile's cache suffix is still appended to `modelsDir`.
 - `image` — full reference, used as-is; defaults to the digest-pinned `0.23.6` release (bump + `podman pull` to upgrade; with a non-root `user`, pull **as that user** — see below).
-- `user` — systemd `User=` for units (default `root`). Non-root means **rootless podman**: the container process runs as that uid and the image lives in that user's own storage (`podmanHome`), so it must be pulled by them — a root `podman pull` does not help. The user needs `video`/`render` group access for `/dev/kfd` + `/dev/dri`; the module handles linger, subuid/subgid allocation and ownership of `modelsDir`/`podmanHome` (tmpfiles).
+- `user` — systemd `User=` for units (default `root`). Non-root means **rootless podman**: the container process runs as that uid and the image lives in that user's own storage (`podmanHome`), so it must be pulled by them — a root `podman pull` does not help. The user needs `video`/`render` group access for `/dev/kfd` + `/dev/dri`; the module handles linger, subuid/subgid allocation and ownership of the effective `modelsDir`/`podmanHome` (tmpfiles).
 - `podmanHome` — `$HOME` for the unit in rootless mode (default `/var/lib/halogen`): the user's podman storage (image layers — reserve tens of GiB) and stray state. Put it on a big volume; unused for root runs.
 - `port` / `enginePort` — 8731 / 8730.
-- `modelsDir` — base directory where the checkpoint, quality sidecar and `tokenizer/` live. The active profile may append its cache suffix (`qwen4` appends `-qwen4` so both weight trees can coexist).
-- `download.{enable,repo,revision,exclude}` — host-side weight fetch before each start. Repo/revision/exclude default from `profile`.
+- `modelsDir` — base directory where the checkpoint, quality sidecar and `tokenizer/` live. The effective directory is this path plus the active profile's cache suffix (`qwen4` appends `-qwen4` so both weight trees can coexist); downloads, mounts, ExecStartPre checks, and tmpfiles all use that effective path.
+- `download.{enable,repo,revision,exclude}` — host-side weight fetch before each start. Repo/revision/exclude default from `profile`. An empty `revision` (`""`) falls back to the active profile's pinned revision with `toVersionedDir = true` (the default); with `toVersionedDir = false`, it omits `--revision` and floats on the repo's default branch.
 - `enableVision` — sets `HALOGEN_VISION_TOWER=1` (vision sidecar must be in the effective `modelsDir`).
 - `environment` — extra `HALOGEN_*` overrides, merged over the active profile's `environment` defaults. Do **not** mirror shipped defaults here: when the image changes, a stale override silently wins (upstream's own words on their compose file). See upstream `docs/FLAGS.md`.
 - `extraRunArgs` — raw `podman run` pass-through, appended last.
@@ -85,7 +85,7 @@ If the HuggingFace repo is gated, the weight fetch needs a token: put `HUGGING_F
 
 ### Rootless mode — what the module does, and troubleshooting
 
-Setting `user` to a non-root user means rootless podman. The module self-configures everything this needs — **linger**, subuid/subgid range allocation, setuid `newuidmap`/`newgidmap` wrappers, unit `$HOME` (`podmanHome`) + `XDG_RUNTIME_DIR`, and ownership of `modelsDir`/`podmanHome` (tmpfiles) — and runs `virtualisation.podman.package` (which finds the setuid helpers in `/run/wrappers`) instead of plain `pkgs.podman`. You only supply: the user, device-group membership (`video`/`render`), and the image pull (above).
+Setting `user` to a non-root user means rootless podman. The module self-configures everything this needs — **linger**, subuid/subgid range allocation, setuid `newuidmap`/`newgidmap` wrappers, unit `$HOME` (`podmanHome`) + `XDG_RUNTIME_DIR`, and ownership of the effective `modelsDir`/`podmanHome` (tmpfiles) — and runs `virtualisation.podman.package` (which finds the setuid helpers in `/run/wrappers`) instead of plain `pkgs.podman`. You only supply: the user, device-group membership (`video`/`render`), and the image pull (above).
 
 Failure signatures seen in the wild, all fixed in this module but useful to recognize:
 

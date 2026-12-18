@@ -12,9 +12,11 @@
 # and a deployed server makes no outbound connections.
 #
 # Versioned weights layout (the default, `download.toVersionedDir = true`).
-# `modelsDir` is the BASE directory, not the tree the server reads:
+# `modelsDir` is the BASE directory; the active profile appends its cache
+# suffix (`qwen3`: unchanged, `qwen4`: `-qwen4`). The effective directory —
+# not the tree the server reads — holds:
 #
-#   modelsDir/
+#   <effective modelsDir>/
 #   ├── .cache/                     hf metadata (survives version pruning)
 #   ├── versions/
 #   │   ├── e053f488.../            one weight tree per revision
@@ -97,7 +99,9 @@ let
   # Built-in model profiles. Each profile carries the model-specific weights
   # identity (repo, revision, excluded checkpoints), a model cache suffix so two
   # profiles never share weights, and any profile-level runtime defaults. Host
-  # settings (`download.*`, `environment`, `modelsDir`) still override these.
+  # `download.*` and `environment` settings override profile defaults; `modelsDir`
+  # supplies the base directory, and the active profile's suffix is always
+  # appended to it.
   profiles = {
     qwen3 = {
       label = "Qwen3.8-Flash-Next";
@@ -639,8 +643,9 @@ in
           }`"
         ) (builtins.attrNames profiles)}
 
-        Explicit `download.*`, `environment`, and `modelsDir` settings still
-        override the profile defaults. Only one profile is instantiated at a
+        Explicit `download.*`, `environment`, and the base `modelsDir` setting
+        still override the profile defaults; the active profile's cache suffix
+        is still appended to `modelsDir`. Only one profile is instantiated at a
         time, so port and GPU memory ownership stay exclusive.
       '';
     };
@@ -658,7 +663,7 @@ in
         (podmanHome) — it must be pulled BY that user, a root `podman pull`
         does not help. The user needs render/video group access for /dev/kfd
         + /dev/dri; the module handles linger, subuid/subgid range
-        allocation and ownership of modelsDir/podmanHome (tmpfiles).
+        allocation and ownership of the effective modelsDir/podmanHome (tmpfiles).
 
         The weights sync unit always runs as root regardless of this option,
         because it has to restart the server units once a new tree lands.
@@ -720,8 +725,8 @@ in
         neither pullable nor present, the unit fails and retries on a
         bounded schedule (`Restart=on-failure`, 10 attempts in 10 minutes).
         The role units order after it (`After=`) but do not `Requires=` it,
-        so a pull timeout — e.g. disk IO starved by a concurrent ~112 GiB
-        weights fetch — cannot stop a server that is already running. The
+        so a pull timeout — e.g. disk IO starved by a concurrent weight-tree
+        fetch — cannot stop a server that is already running. The
         role units' own `Restart=on-failure` keeps retrying until the image
         lands, which is a loud failure the host health gate sees rather than
         a silently stale container.
@@ -739,7 +744,8 @@ in
       default = "all";
       description = ''
         all: one container running engine + OpenAI front-end (the upstream
-        quickstart shape); restarting reloads the ~115 GiB model.
+        quickstart shape); restarting reloads the active profile's model
+        (Qwen3.8 ~115 GiB, Qwen4 ~41 GiB).
 
         split: two units on host networking, so an API restart costs no weight
         reload; only the API port is reachable from outside, the engine stays
@@ -770,8 +776,10 @@ in
         `/opt/llm/models/halogen-qwen4`). With `download.toVersionedDir` (the
         default) the effective directory holds `versions/<revision>/` plus a
         `current` symlink, and the container mounts `current` as /models — so
-        this path stays constant across weight bumps. Needs ~2x the weight size
-        of headroom on a big volume during a bump (on llm01 that is /opt/llm).
+        this path stays constant across weight bumps. The effective directory
+        (this path plus the active profile suffix) is what downloads,
+        ExecStartPre, mounts and tmpfiles all use. Needs ~2x the weight size of
+        headroom on a big volume during a bump (on llm01 that is /opt/llm).
 
         With versioning off it is the weight tree itself, exactly as
         `hf download <repo> --local-dir` writes it.
@@ -794,8 +802,11 @@ in
             description = ''
               HuggingFace commit sha to pin the weights to. Defaults to the
               active profile's pinned revision so the weights are as immutable
-              as the image. Setting it to "" means the repo's default branch,
-              which floats: an upstream push would swap the model underneath a
+              as the image. Setting it to "" falls back to the active profile's
+              revision in the versioned layout (the default). With
+              `download.toVersionedDir = false`, the unversioned `hf download`
+              omits `--revision` and floats on the repo's default branch, which
+              is dangerous: an upstream push would swap the model underneath a
               digest-pinned image with no review and no rollback path, and may
               not even match what that image expects.
             '';
@@ -804,9 +815,10 @@ in
             type = lib.types.bool;
             default = true;
             description = ''
-              Fetch into `<modelsDir>/versions/<revision>/` and point
-              `<modelsDir>/current` at the live revision, instead of pulling
-              straight into `modelsDir`.
+              Fetch into the active profile's effective models directory
+              (`modelsDir` plus its cache suffix) under `versions/<revision>/`,
+              and point its `current` sibling at the live revision, instead of
+              pulling straight into the effective directory.
 
               Because the units mount `current`, a revision bump no longer
               changes the server units at all. The switch writes the revision to
@@ -816,7 +828,7 @@ in
               while the old server keeps serving, flips the symlink, and only
               then restarts the server to load it. The deploy never waits on the
               transfer, and the window where the server is down is the weight
-              load (minutes), not the ~112 GiB transfer (hours).
+              load (minutes), not the full weight-tree transfer (hours).
 
               Superseded versions are pruned BEFORE each fetch, so the volume
               only ever needs room for two: the live tree and the one being
@@ -824,8 +836,9 @@ in
               file (or pointing `current` at the older tree) and letting the
               path unit act.
 
-              Set false for the original behaviour (fetch into `modelsDir` in
-              the role unit's ExecStartPre, which blocks startup).
+              Set false for the original behaviour (fetch into the effective
+              models directory in the role unit's ExecStartPre, which blocks
+              startup).
             '';
           };
           options.exclude = lib.mkOption {
@@ -855,9 +868,10 @@ in
       description = ''
         When enabled, the weights are fetched with `hf download <repo>
         --revision <rev> --local-dir <dir>`: the first time it transfers
-        ~118 GiB (it resumes when interrupted), afterwards hf-hub
-        re-verifies existing files and only fetches what changed. The
-        container therefore never dials out.
+        the weights this profile fetches (Qwen3.8 ~118 GiB, Qwen4 ~41 GiB; it
+        resumes when interrupted), afterwards hf-hub re-verifies existing
+        files and only fetches what changed. The container therefore never
+        dials out.
 
         With `toVersionedDir = true` (default) that fetch runs in its own
         `halogen-flash-weights.service` oneshot, triggered by
@@ -875,7 +889,8 @@ in
         downstream).
 
         When disabled, provision the directory yourself (`hf download ...
-        --local-dir <modelsDir>` by hand) — a plain `test -d` runs instead.
+        --local-dir <effective modelsDir>` by hand) — a plain `test -d` runs
+        instead.
       '';
     };
 

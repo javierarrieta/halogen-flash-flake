@@ -190,6 +190,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: ./tests/test-no-mentions.sh
 
+      - name: Bump exclude parser regression
+        # The bump script rewrites profiles.qwen3.exclude, not the old
+        # options.exclude default expression. Pure bash/python like the
+        # no-mention gate above, so it runs before the nix installer.
+        run: ./tests/test-bump-excludes.sh
+
       - uses: DeterminateSystems/nix-installer-action@v14
 
       - name: Evaluate the module against its pinned nixpkgs

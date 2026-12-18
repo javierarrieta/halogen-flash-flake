@@ -187,46 +187,172 @@ for mode in all split; do
 done
 
 # 16. Built-in model profiles: selecting a profile must carry its weights
-#     identity, cache suffix, and environment defaults without host overrides.
+#     identity, cache suffix, and environment defaults; explicit host settings
+#     must win, and the suffix must reach generated pre-check paths/rootless
+#     tmpfiles as well as mounts. Avoid pinning image/revision/exclude literals
+#     here because scripts/bump-image.sh mutates only nixos/module.nix.
 render_profile() {
-  nix-instantiate --eval --raw \
-    --expr "import ./tests/profile-render.nix { profile = \"$1\"; }" 2>/dev/null
+  local out rc=0 err
+  err="$(mktemp)"
+  out="$(nix-instantiate --eval --raw \
+    --expr 'import ./tests/profile-render.nix' "$@" 2>"$err")" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    cat "$err" >&2
+    rm -f "$err"
+    return "$rc"
+  fi
+  rm -f "$err"
+  printf '%s' "$out"
 }
-expect_profile_line() {
-  local label="$1" out="$2" line="$3"
-  if printf '%s\n' "$out" | grep -qxF "$line"; then
-    ok "$label: $line"
+profile_value() {
+  printf '%s\n' "$2" | sed -n "s/^$1=//p" | head -n1
+}
+expect_profile_key() {
+  local label="$1" out="$2" key="$3"
+  if printf '%s\n' "$out" | grep -q "^${key}="; then
+    ok "$label: $key is present"
   else
-    fail "$label: missing '$line'"
+    fail "$label: missing $key"
+  fi
+}
+expect_profile_value() {
+  local label="$1" out="$2" key="$3" want="$4"
+  local got
+  got="$(profile_value "$key" "$out")"
+  if [ "$got" = "$want" ]; then
+    ok "$label: $key=$got"
+  else
+    fail "$label: $key expected '$want', got '$got'"
+  fi
+}
+expect_profile_contains() {
+  local label="$1" out="$2" needle="$3"
+  if printf '%s\n' "$out" | grep -qF -- "$needle"; then
+    ok "$label: contains $needle"
+  else
+    fail "$label: missing '$needle'"
   fi
 }
 
-P3="$(render_profile qwen3)"
-P4="$(render_profile qwen4)"
-if [ -z "$P3" ] || [ -z "$P4" ]; then
+P3="$(render_profile --argstr profile qwen3)"
+P4="$(render_profile --argstr profile qwen4)"
+POV="$(render_profile --argstr profile qwen3 --argstr modelsDir /srv/custom/models \
+  --arg download "{ repo = \"fixture/repo\"; revision = \"$REV_B\"; exclude = [ \"fixture-drop-*\" ]; }" \
+  --arg environment '{ HALOGEN_KV_POOL_POSITIONS = "123456"; HALOGEN_CACHE_BRANCHES = "9"; }')"
+P4R="$(render_profile --argstr profile qwen4 --argstr modelsDir /srv/alt/models --argstr user halogen)"
+PEMPTY="$(render_profile --argstr profile qwen3 --arg download '{ revision = ""; }')"
+if [ -z "$P3" ] || [ -z "$P4" ] || [ -z "$POV" ] || [ -z "$P4R" ] || [ -z "$PEMPTY" ]; then
   fail "profile render failed"
 else
-  expect_profile_line qwen3 "$P3" "REPO=peonist-ai/halogen-qwen3.8-flash-next"
-  expect_profile_line qwen3 "$P3" "REVISION=3842e1096091b74d1e62c1651bc6cf88dd6e063b"
-  expect_profile_line qwen3 "$P3" "EXCLUDE=qwen38-flash-next-w4b*,qwen38-flash-next-ht43*"
-  expect_profile_line qwen3 "$P3" "IMAGE=ghcr.io/peonist-ai/halogen-flash-server:0.23.6@sha256:983091a58b0f25682ee8d2cea63addfdd5469c5c0dba62723a108a51a0a1bd54"
-  expect_profile_line qwen3 "$P3" "MOUNTS_QWEN3=true"
-  expect_profile_line qwen3 "$P3" "MOUNTS_QWEN4=false"
-  expect_profile_line qwen3 "$P3" "KV_POOL=true"
-  expect_profile_line qwen3 "$P3" "CACHE_BRANCHES=true"
-  expect_profile_line qwen3 "$P3" "VISION=true"
-  expect_profile_line qwen3 "$P3" "WEIGHTS_QWEN4=false"
+  p3rev="$(profile_value REVISION "$P3")"
+  p4rev="$(profile_value REVISION "$P4")"
+  p3count="$(profile_value EXCLUDE_COUNT "$P3")"
 
-  expect_profile_line qwen4 "$P4" "REPO=peonist-ai/halogen-qwen4-35b-a3b-ht4"
-  expect_profile_line qwen4 "$P4" "REVISION=fd1c9c83f45e645564ea18b8c151ad33f199d89d"
-  expect_profile_line qwen4 "$P4" "EXCLUDE="
-  expect_profile_line qwen4 "$P4" "IMAGE=ghcr.io/peonist-ai/halogen-flash-server:0.23.6@sha256:983091a58b0f25682ee8d2cea63addfdd5469c5c0dba62723a108a51a0a1bd54"
-  expect_profile_line qwen4 "$P4" "MOUNTS_QWEN3=false"
-  expect_profile_line qwen4 "$P4" "MOUNTS_QWEN4=true"
-  expect_profile_line qwen4 "$P4" "KV_POOL=false"
-  expect_profile_line qwen4 "$P4" "CACHE_BRANCHES=false"
-  expect_profile_line qwen4 "$P4" "VISION=true"
-  expect_profile_line qwen4 "$P4" "WEIGHTS_QWEN4=true"
+  expect_profile_value qwen3 "$P3" REPO peonist-ai/halogen-qwen3.8-flash-next
+  expect_profile_value qwen3 "$P3" MOUNTS_QWEN3 true
+  expect_profile_value qwen3 "$P3" MOUNTS_QWEN4 false
+  expect_profile_value qwen3 "$P3" PRECHECK_QWEN3 true
+  expect_profile_value qwen3 "$P3" PRECHECK_QWEN4 false
+  expect_profile_value qwen3 "$P3" KV_POOL true
+  expect_profile_value qwen3 "$P3" CACHE_BRANCHES true
+  expect_profile_value qwen3 "$P3" VISION true
+  expect_profile_value qwen3 "$P3" WEIGHTS_QWEN3 true
+  expect_profile_value qwen3 "$P3" WEIGHTS_QWEN4 false
+  expect_profile_value qwen3 "$P3" WEIGHTS_SYNC_QWEN3 true
+  expect_profile_value qwen3 "$P3" WEIGHTS_SYNC_QWEN4 false
+  expect_profile_value qwen3 "$P3" VERSIONS_QWEN3 true
+  expect_profile_value qwen3 "$P3" VERSIONS_QWEN4 false
+  expect_profile_value qwen3 "$P3" CURRENT_LINK_QWEN3 true
+  expect_profile_value qwen3 "$P3" CURRENT_LINK_QWEN4 false
+  expect_profile_value qwen3 "$P3" RUNTIME_DIR false
+  if [ -n "$p3rev" ]; then
+    ok "qwen3: profile revision is set"
+  else
+    fail "qwen3: profile revision is empty"
+  fi
+  expect_profile_value qwen3 "$P3" TARGET_REVISION "$p3rev"
+  if [ -n "$p3count" ] && [ "$p3count" -ge 0 ] 2>/dev/null; then
+    ok "qwen3: profile exclude count is valid ($p3count)"
+  else
+    fail "qwen3: profile exclude count is missing or not a non-negative integer"
+  fi
+
+  expect_profile_value qwen4 "$P4" REPO peonist-ai/halogen-qwen4-35b-a3b-ht4
+  expect_profile_value qwen4 "$P4" EXCLUDE_COUNT 0
+  expect_profile_value qwen4 "$P4" MOUNTS_QWEN3 false
+  expect_profile_value qwen4 "$P4" MOUNTS_QWEN4 true
+  expect_profile_value qwen4 "$P4" PRECHECK_QWEN3 false
+  expect_profile_value qwen4 "$P4" PRECHECK_QWEN4 true
+  expect_profile_value qwen4 "$P4" KV_POOL false
+  expect_profile_value qwen4 "$P4" CACHE_BRANCHES false
+  expect_profile_value qwen4 "$P4" VISION true
+  expect_profile_value qwen4 "$P4" WEIGHTS_QWEN3 false
+  expect_profile_value qwen4 "$P4" WEIGHTS_QWEN4 true
+  expect_profile_value qwen4 "$P4" WEIGHTS_SYNC_QWEN3 false
+  expect_profile_value qwen4 "$P4" WEIGHTS_SYNC_QWEN4 true
+  expect_profile_value qwen4 "$P4" VERSIONS_QWEN3 false
+  expect_profile_value qwen4 "$P4" VERSIONS_QWEN4 true
+  expect_profile_value qwen4 "$P4" CURRENT_LINK_QWEN3 false
+  expect_profile_value qwen4 "$P4" CURRENT_LINK_QWEN4 true
+  expect_profile_value qwen4 "$P4" RUNTIME_DIR false
+  if [ -n "$p4rev" ]; then
+    ok "qwen4: profile revision is set"
+  else
+    fail "qwen4: profile revision is empty"
+  fi
+  expect_profile_value qwen4 "$P4" TARGET_REVISION "$p4rev"
+  if [ -n "$p3rev" ] && [ -n "$p4rev" ] && [ "$p3rev" != "$p4rev" ]; then
+    ok "qwen3 and qwen4 pin distinct revisions"
+  else
+    fail "qwen3 and qwen4 revisions are not distinct"
+  fi
+
+  expect_profile_value override "$POV" REPO fixture/repo
+  expect_profile_value override "$POV" REVISION "$REV_B"
+  expect_profile_value override "$POV" TARGET_REVISION "$REV_B"
+  expect_profile_value override "$POV" EXCLUDE "fixture-drop-*"
+  expect_profile_value override "$POV" EXCLUDE_COUNT 1
+  expect_profile_value override "$POV" MOUNTS_QWEN3 true
+  expect_profile_value override "$POV" MOUNTS_QWEN4 false
+  expect_profile_value override "$POV" PRECHECK_QWEN3 true
+  expect_profile_value override "$POV" PRECHECK_QWEN4 false
+  expect_profile_value override "$POV" WEIGHTS_QWEN3 true
+  expect_profile_value override "$POV" WEIGHTS_QWEN4 false
+  expect_profile_value override "$POV" WEIGHTS_SYNC_QWEN3 true
+  expect_profile_value override "$POV" WEIGHTS_SYNC_QWEN4 false
+  expect_profile_value override "$POV" VERSIONS_QWEN3 true
+  expect_profile_value override "$POV" VERSIONS_QWEN4 false
+  expect_profile_value override "$POV" CURRENT_LINK_QWEN3 true
+  expect_profile_value override "$POV" CURRENT_LINK_QWEN4 false
+  expect_profile_value override "$POV" KV_POOL false
+  expect_profile_value override "$POV" CACHE_BRANCHES false
+  expect_profile_contains override "$POV" "HALOGEN_KV_POOL_POSITIONS=123456"
+  expect_profile_contains override "$POV" "HALOGEN_CACHE_BRANCHES=9"
+
+  expect_profile_value qwen4-rootless "$P4R" REPO peonist-ai/halogen-qwen4-35b-a3b-ht4
+  expect_profile_value qwen4-rootless "$P4R" REVISION "$p4rev"
+  expect_profile_value qwen4-rootless "$P4R" MOUNTS_QWEN3 false
+  expect_profile_value qwen4-rootless "$P4R" MOUNTS_QWEN4 true
+  expect_profile_value qwen4-rootless "$P4R" PRECHECK_QWEN3 false
+  expect_profile_value qwen4-rootless "$P4R" PRECHECK_QWEN4 true
+  expect_profile_value qwen4-rootless "$P4R" WEIGHTS_QWEN3 false
+  expect_profile_value qwen4-rootless "$P4R" WEIGHTS_QWEN4 true
+  expect_profile_value qwen4-rootless "$P4R" WEIGHTS_SYNC_QWEN3 false
+  expect_profile_value qwen4-rootless "$P4R" WEIGHTS_SYNC_QWEN4 true
+  expect_profile_value qwen4-rootless "$P4R" VERSIONS_QWEN3 false
+  expect_profile_value qwen4-rootless "$P4R" VERSIONS_QWEN4 true
+  expect_profile_value qwen4-rootless "$P4R" CURRENT_LINK_QWEN3 false
+  expect_profile_value qwen4-rootless "$P4R" CURRENT_LINK_QWEN4 true
+  expect_profile_value qwen4-rootless "$P4R" TMPFILES_QWEN3 false
+  expect_profile_value qwen4-rootless "$P4R" TMPFILES_QWEN4 true
+  expect_profile_value qwen4-rootless "$P4R" RUNTIME_DIR true
+  expect_profile_value qwen4-rootless "$P4R" KV_POOL false
+  expect_profile_value qwen4-rootless "$P4R" CACHE_BRANCHES false
+  expect_profile_value qwen4-rootless "$P4R" VISION true
+
+  expect_profile_key revision-empty "$PEMPTY" REVISION
+  expect_profile_value revision-empty "$PEMPTY" REVISION ""
+  expect_profile_value revision-empty "$PEMPTY" TARGET_REVISION "$p3rev"
 fi
 
 exit "$status"

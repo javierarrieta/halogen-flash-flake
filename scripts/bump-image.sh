@@ -36,7 +36,7 @@
 #   weights_noop     "true" if the revision moved but no downloaded byte did
 #   changed          "true" if either does (module.nix was patched)
 #   reason           "bump" | "tag-moved" | "none" (image-side only)
-#   exclude_changed  "true" if the download.exclude default was re-patched
+#   exclude_changed  "true" if the qwen3 profile's exclude list was re-patched
 #   download_gib     projected download (GiB) with the final exclude list
 #   excluded_gib     projected skipped size (GiB)
 #   exclude_added    count of brand-new large files auto-excluded
@@ -62,6 +62,10 @@ WEIGHTS_REPO="${WEIGHTS_REPO:-peonist-ai/halogen-qwen3.8-flash-next}"
 MODULE="${MODULE:-nixos/module.nix}"
 BODY_FILE="${BODY_FILE:-${RUNNER_TEMP:-/tmp}/halogen-bump-body.md}"
 TARGET="${TARGET:-}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+# Only the default qwen3 weights repo is tracked. profiles.qwen4's repo and
+# revision are manually pinned and intentionally untouched by this automation.
 
 # Path within GHCR's API namespace (strip the registry host).
 GHCR_PATH="${IMAGE#ghcr.io/}"
@@ -191,7 +195,7 @@ out weights_probe "${weights_probe}"
 #
 # So the revision counts as moved only when the bytes that would actually be
 # fetched moved. "Fetched" means the files the engine reads -- *.hgn plus
-# tokenizer/ -- minus what download.exclude skips. Repo documentation
+# tokenizer/ -- minus what the qwen3 profile's exclude list skips. Repo documentation
 # (README.md, halogen.jpg, .gitattributes) is left out of the fingerprint: the
 # container never reads it and the server never validates it.
 #
@@ -200,13 +204,16 @@ out weights_probe "${weights_probe}"
 # weights bump is far worse than a spurious one.
 weights_content="unknown"
 if [ -n "${new_weights}" ] && [ "${new_weights}" != "${cur_weights}" ]; then
-  wt_old="$(mktemp)"; wt_new="$(mktemp)"
+  wt_old="$(mktemp)"; wt_new="$(mktemp)"; wt_err="$(mktemp)"
   curl -fsSL --retry 2 "https://huggingface.co/api/models/${WEIGHTS_REPO}/tree/${cur_weights}?recursive=true" -o "${wt_old}" 2>/dev/null || true
   curl -fsSL --retry 2 "https://huggingface.co/api/models/${WEIGHTS_REPO}/tree/${new_weights}?recursive=true" -o "${wt_new}" 2>/dev/null || true
-  weights_content="$(python3 - "${MODULE}" "${wt_old}" "${wt_new}" <<'PY' 2>/dev/null || true
-import json, re, sys, fnmatch, hashlib
+  if ! weights_content="$(python3 - "${MODULE}" "${wt_old}" "${wt_new}" "${SCRIPT_DIR}" 2>"${wt_err}" <<'PY'
+import json, sys, fnmatch, hashlib
 
-module_path, old_p, new_p = sys.argv[1:4]
+module_path, old_p, new_p, script_dir = sys.argv[1:5]
+sys.dont_write_bytecode = True
+sys.path.insert(0, script_dir)
+from bump_excludes import read_patterns
 
 
 def load(p):
@@ -234,8 +241,7 @@ def load(p):
 
 with open(module_path, encoding="utf-8") as fh:
     text = fh.read()
-m = re.search(r'options\.exclude\s*=\s*lib\.mkOption\s*\{.*?default\s*=\s*\[(.*?)\];', text, re.S)
-pats = re.findall(r'"([^"]*)"', m.group(1)) if m else []
+pats = read_patterns(text)
 
 
 def fingerprint(files):
@@ -253,8 +259,12 @@ if old is None or new is None or not old or not new:
     sys.exit(0)
 print("same" if fingerprint(old)[0] == fingerprint(new)[0] else "different")
 PY
-)"
-  rm -f "${wt_old}" "${wt_new}"
+)"; then
+    fingerprint_err="$(awk 'NF { last = $0 } END { print last }' "${wt_err}" 2>/dev/null || true)"
+    echo "::warning::could not fingerprint weights content: ${fingerprint_err}" >&2
+    weights_content="unknown"
+  fi
+  rm -f "${wt_old}" "${wt_new}" "${wt_err}"
 fi
 [ -n "${weights_content}" ] || weights_content="unknown"
 out weights_content "${weights_content}"
@@ -433,12 +443,15 @@ if [ "${weights_changed}" = "true" ] && [ -n "${new_weights}" ]; then
   curl -fsSL --retry 2 "https://huggingface.co/api/models/${WEIGHTS_REPO}/tree/${cur_weights}?recursive=true" -o "${old_tree}" 2>/dev/null || true
   curl -fsSL --retry 2 "https://huggingface.co/api/models/${WEIGHTS_REPO}/tree/${new_weights}?recursive=true" -o "${new_tree}" 2>/dev/null || true
 
-  if python3 - "${MODULE}" "${old_tree}" "${new_tree}" "${EXCLUDE_MIN_GIB}" "${DOWNLOAD_BUDGET_GIB}" "${excl_report}" > "${excl_vars}" 2>"${excl_vars}.err" <<'PY'
-import json, re, sys, fnmatch
+  if python3 - "${MODULE}" "${old_tree}" "${new_tree}" "${EXCLUDE_MIN_GIB}" "${DOWNLOAD_BUDGET_GIB}" "${excl_report}" "${SCRIPT_DIR}" > "${excl_vars}" 2>"${excl_vars}.err" <<'PY'
+import json, sys, fnmatch
 
-# argv: module old_tree new_tree min_gib budget report_path
-module_path, old_tree_p, new_tree_p, min_gib, budget, report_p = sys.argv[1:7]
+# argv: module old_tree new_tree min_gib budget report_path script_dir
+module_path, old_tree_p, new_tree_p, min_gib, budget, report_p, script_dir = sys.argv[1:8]
 min_gib = float(min_gib); budget = float(budget)
+sys.dont_write_bytecode = True
+sys.path.insert(0, script_dir)
+from bump_excludes import patch_text, read_patterns
 GIB = 1024 ** 3
 
 
@@ -472,8 +485,7 @@ old_files = load(old_tree_p)
 
 with open(module_path, encoding="utf-8") as fh:
     text = fh.read()
-m = re.search(r'options\.exclude\s*=\s*lib\.mkOption\s*\{.*?default\s*=\s*\[(.*?)\];', text, re.S)
-cur_patterns = re.findall(r'"([^"]*)"', m.group(1)) if m else []
+cur_patterns = read_patterns(text)
 
 if new_files is None:
     print("exclude_changed=false")
@@ -506,20 +518,13 @@ over = dl_gib > budget
 review = "true" if (added or over or stale) else "false"
 
 if exclude_changed == "true":
-    # Reuse the anchored regex (NOT a bare find("default")): the option's
-    # comment mentions "defaultRepo"/"set [ ]", which a naive find matches and
-    # then corrupts. This matches the real `default = [ ... ];` only.
-    m2 = re.search(r'(options\.exclude\s*=\s*lib\.mkOption\s*\{.*?default\s*=\s*)(\[.*?\];)', text, re.S)
-    if not m2:
-        sys.exit("could not locate options.exclude default to patch")
-    g1 = m2.group(1)
-    dpos = g1.rfind("default")
-    indent = g1[g1.rfind("\n", 0, dpos) + 1:dpos]
-    if final:
-        inner = "[\n" + "".join(f'{indent}  "{p}"\n' for p in final) + f"{indent}];"
-    else:
-        inner = "[ ];"
-    text = text[:m2.start(2)] + inner + text[m2.end(2):]
+    # The helper anchors on profiles.qwen3.exclude, not options.exclude: the
+    # option now defaults to activeProfile.exclude and a loose regex would bind
+    # to a later list default (extraRunArgs) instead.
+    try:
+        text = patch_text(text, final)
+    except ValueError as exc:
+        sys.exit(str(exc))
     with open(module_path, "w", encoding="utf-8") as fh:
         fh.write(text)
 
@@ -568,7 +573,8 @@ PY
     done < "${excl_vars}"
     [ -s "${excl_report}" ] && exclude_report="$(cat "${excl_report}")"
   else
-    echo "::warning::could not re-derive download exclusions: $(cat "${excl_vars}.err")" >&2
+    exclude_err="$(awk 'NF { last = $0 } END { print last }' "${excl_vars}.err" 2>/dev/null || true)"
+    echo "::warning::could not re-derive download exclusions: ${exclude_err}" >&2
   fi
   rm -f "${old_tree}" "${new_tree}" "${excl_report}" "${excl_vars}" "${excl_vars}.err"
 
