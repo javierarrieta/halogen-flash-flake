@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Read and patch the tracked qwen3 download exclude list in nixos/module.nix.
+"""Read and patch the tracked qwen3.8-flash-next download exclude list in nixos/module.nix.
 
-scripts/bump-image.sh tracks the qwen3 weights repo. The curated denylist lives
-in the qwen3 profile literal, not in options.exclude's default expression, so
-the parser and patcher must anchor on profiles.qwen3 explicitly and never touch
-unrelated list defaults such as extraRunArgs.
+scripts/bump-image.sh tracks the qwen3.8-flash-next weights repo. The curated
+denylist lives in that model profile literal, not in options.exclude's default
+expression, so the parser and patcher must anchor on
+profiles."qwen3.8-flash-next" explicitly and never touch unrelated list defaults
+such as extraRunArgs.
 """
 
 import re
@@ -24,27 +25,18 @@ _NIX_UNESCAPE = {
 # `exclude = [ ... ];` is either multiline or the inline `[ ];` our patch writer
 # emits when the list is cleared. Anchor at the start of the line so a comment
 # or another string mentioning "exclude" cannot be mistaken for the option.
-# Bound every span at the next profile marker so a reformatted qwen3 closing
-# delimiter can never make the match run into qwen4.
+# Bound every span at the next quoted profile marker so a reformatted
+# qwen3.8-flash-next closing delimiter can never make the match run into
+# qwen4-35b-a3b-ht4.
 _CLOSE = r"\s*\]\s*(?:/\*.*?\*/\s*)?;"
-_GUARD = r"(?:(?!^\s*qwen4\s*=\s*\{).)*?"
+_Q3 = r'^\s*"qwen3\.8-flash-next"\s*=\s*\{'
+_GUARD = r'(?:(?!^\s*"[^"]+"\s*=\s*\{).)*?'
 READ_RE = re.compile(
-    r"profiles\s*=\s*\{.*?^\s*qwen3\s*=\s*\{"
-    + _GUARD
-    + r"^\s*exclude\s*=\s*\[("
-    + _GUARD
-    + r")"
-    + _CLOSE,
+    r"profiles\s*=\s*\{.*?" + _Q3 + _GUARD + r"^\s*exclude\s*=\s*\[(" + _GUARD + r")" + _CLOSE,
     re.S | re.M,
 )
 PATCH_RE = re.compile(
-    r"(profiles\s*=\s*\{.*?^\s*qwen3\s*=\s*\{"
-    + _GUARD
-    + r"^\s*exclude\s*=\s*)"
-    + r"(\["
-    + _GUARD
-    + _CLOSE
-    + r")",
+    r"(profiles\s*=\s*\{.*?" + _Q3 + _GUARD + r"^\s*exclude\s*=\s*)" + r"(\[" + _GUARD + _CLOSE + r")",
     re.S | re.M,
 )
 
@@ -77,18 +69,18 @@ def _nix_unescape(raw):
 
 
 def read_patterns(text):
-    """Return the string patterns from profiles.qwen3.exclude."""
+    """Return the string patterns from profiles."qwen3.8-flash-next".exclude."""
     match = READ_RE.search(text)
     if match is None:
-        raise ValueError("no profiles.qwen3 exclude list found")
+        raise ValueError("no profiles.\"qwen3.8-flash-next\" exclude list found")
     return [_nix_unescape(m.group(1)) for m in _NIX_STRING_RE.finditer(match.group(1))]
 
 
 def patch_text(text, patterns):
-    """Return text with profiles.qwen3.exclude replaced by patterns."""
+    """Return text with profiles."qwen3.8-flash-next".exclude replaced by patterns."""
     match = PATCH_RE.search(text)
     if match is None:
-        raise ValueError("no profiles.qwen3 exclude list found to patch")
+        raise ValueError("no profiles.\"qwen3.8-flash-next\" exclude list found to patch")
     prefix = match.group(1)
     exclude_pos = prefix.rfind("exclude")
     indent = prefix[prefix.rfind("\n", 0, exclude_pos) + 1:exclude_pos]

@@ -12,9 +12,10 @@
 # and a deployed server makes no outbound connections.
 #
 # Versioned weights layout (the default, `download.toVersionedDir = true`).
-# `modelsDir` is the BASE directory; the active profile appends its cache
-# suffix (`qwen3`: unchanged, `qwen4`: `-qwen4`). The effective directory —
-# not the tree the server reads — holds:
+# `modelsDir` is the BASE directory; the active model profile appends its
+# cache suffix (`qwen3.8-flash-next`: none, `qwen4-35b-a3b-ht4`:
+# `-qwen4-35b-a3b-ht4`). The effective directory — not the tree the server
+# reads — holds:
 #
 #   <effective modelsDir>/
 #   ├── .cache/                     hf metadata (survives version pruning)
@@ -96,14 +97,14 @@ let
   # reports the upstream sha.
   defaultWeightsRevision = "3842e1096091b74d1e62c1651bc6cf88dd6e063b";
 
-  # Built-in model profiles. Each profile carries the model-specific weights
-  # identity (repo, revision, excluded checkpoints), a model cache suffix so two
-  # profiles never share weights, and any profile-level runtime defaults. Host
-  # `download.*` and `environment` settings override profile defaults; `modelsDir`
-  # supplies the base directory, and the active profile's suffix is always
-  # appended to it.
+  # Built-in model profiles. Each model profile carries the model-specific
+  # weights identity (repo, revision, excluded checkpoints), a model cache
+  # suffix so two profiles never share weights, and any profile-level runtime
+  # defaults. Host `download.*` and `environment` settings override model
+  # profile defaults; `modelsDir` supplies the base directory, and the active
+  # model profile's suffix is always appended to it.
   profiles = {
-    qwen3 = {
+    "qwen3.8-flash-next" = {
       label = "Qwen3.8-Flash-Next";
       repo = defaultRepo;
       revision = defaultWeightsRevision;
@@ -117,20 +118,21 @@ let
         HALOGEN_CACHE_BRANCHES = "3";
       };
     };
-    qwen4 = {
+    "qwen4-35b-a3b-ht4" = {
       label = "Qwen4-35B-A3B-HT4";
       repo = "peonist-ai/halogen-qwen4-35b-a3b-ht4";
       revision = "fd1c9c83f45e645564ea18b8c151ad33f199d89d";
       exclude = [ ];
-      modelsDirSuffix = "-qwen4";
+      modelsDirSuffix = "-qwen4-35b-a3b-ht4";
       environment = { };
     };
   };
 
-  activeProfile = profiles.${cfg.profile};
+  activeProfile = profiles.${cfg.modelProfile};
 
-  # Effective cache path. qwen3 keeps modelsDir unchanged; qwen4 appends its
-  # suffix so the two weight trees can coexist on the same volume.
+  # Effective cache path. qwen3.8-flash-next keeps modelsDir unchanged;
+  # qwen4-35b-a3b-ht4 appends its suffix so the two weight trees can coexist
+  # on the same volume.
   activeModelsDir = "${cfg.modelsDir}${activeProfile.modelsDirSuffix}";
 
   # Profile defaults are always active; explicit host environment keys win.
@@ -626,14 +628,15 @@ in
   options.services.halogenFlash = {
     enable = lib.mkEnableOption "halogen-flash-server, the ROCm inference server for Qwen models on AMD Strix Halo";
 
-    profile = lib.mkOption {
+    modelProfile = lib.mkOption {
       type = lib.types.enum (builtins.attrNames profiles);
-      default = "qwen3";
+      default = "qwen3.8-flash-next";
       description = ''
         Built-in model profile. Selects the model weights identity
-        (`download.repo`, `download.revision`, `download.exclude`), the
+        (`download.repo`, `download.revision`, `download.exclude`), the model
         profile's `environment` defaults, and the cache suffix appended to
-        `modelsDir` (qwen3: unchanged; qwen4: `-qwen4`).
+        `modelsDir` (`qwen3.8-flash-next`: none; `qwen4-35b-a3b-ht4`:
+        `-qwen4-35b-a3b-ht4`).
 
         Available profiles:
         ${lib.concatMapStrings (
@@ -644,9 +647,9 @@ in
         ) (builtins.attrNames profiles)}
 
         Explicit `download.*`, `environment`, and the base `modelsDir` setting
-        still override the profile defaults; the active profile's cache suffix
-        is still appended to `modelsDir`. Only one profile is instantiated at a
-        time, so port and GPU memory ownership stay exclusive.
+        still override the model profile defaults; the active model profile's
+        cache suffix is still appended to `modelsDir`. Only one model profile is
+        instantiated at a time, so port and GPU memory ownership stay exclusive.
       '';
     };
 
@@ -744,8 +747,8 @@ in
       default = "all";
       description = ''
         all: one container running engine + OpenAI front-end (the upstream
-        quickstart shape); restarting reloads the active profile's model
-        (Qwen3.8 ~115 GiB, Qwen4 ~41 GiB).
+        quickstart shape); restarting reloads the active model profile's
+        weights (Qwen3.8 ~115 GiB, Qwen4 ~41 GiB).
 
         split: two units on host networking, so an API restart costs no weight
         reload; only the API port is reachable from outside, the engine stays
@@ -770,14 +773,16 @@ in
       default = "/var/lib/halogen/models";
       example = "/opt/llm/halogen/models";
       description = ''
-        Base directory for the weights. The active profile may append a cache
-        suffix so profiles do not share files: qwen3 leaves this path unchanged,
-        qwen4 appends `-qwen4` (so `/opt/llm/models/halogen` becomes
-        `/opt/llm/models/halogen-qwen4`). With `download.toVersionedDir` (the
-        default) the effective directory holds `versions/<revision>/` plus a
-        `current` symlink, and the container mounts `current` as /models — so
-        this path stays constant across weight bumps. The effective directory
-        (this path plus the active profile suffix) is what downloads,
+        Base directory for the weights. The active model profile may append a
+        cache suffix so profiles do not share files: `qwen3.8-flash-next`
+        leaves this path unchanged, `qwen4-35b-a3b-ht4` appends
+        `-qwen4-35b-a3b-ht4` (so `/opt/llm/models/halogen` becomes
+        `/opt/llm/models/halogen-qwen4-35b-a3b-ht4`). With
+        `download.toVersionedDir` (the default) the effective directory holds
+        `versions/<revision>/` plus a `current` symlink, and the container
+        mounts `current` as /models — so this path stays constant across weight
+        bumps. The effective directory (this path plus the active model profile
+        suffix) is what downloads,
         ExecStartPre, mounts and tmpfiles all use. Needs ~2x the weight size of
         headroom on a big volume during a bump (on llm01 that is /opt/llm).
 
@@ -801,9 +806,9 @@ in
             example = "cd24312f5c5e671659f538ed1f489120c658901f";
             description = ''
               HuggingFace commit sha to pin the weights to. Defaults to the
-              active profile's pinned revision so the weights are as immutable
-              as the image. Setting it to "" falls back to the active profile's
-              revision in the versioned layout (the default). With
+              active model profile's pinned revision so the weights are as
+              immutable as the image. Setting it to "" falls back to the active
+              model profile's revision in the versioned layout (the default). With
               `download.toVersionedDir = false`, the unversioned `hf download`
               omits `--revision` and floats on the repo's default branch, which
               is dangerous: an upstream push would swap the model underneath a
@@ -815,7 +820,7 @@ in
             type = lib.types.bool;
             default = true;
             description = ''
-              Fetch into the active profile's effective models directory
+              Fetch into the active model profile's effective models directory
               (`modelsDir` plus its cache suffix) under `versions/<revision>/`,
               and point its `current` sibling at the live revision, instead of
               pulling straight into the effective directory.
@@ -843,9 +848,10 @@ in
           };
           options.exclude = lib.mkOption {
             type = lib.types.listOf lib.types.str;
-            # Default comes from the active profile. qwen3 skips its unused
-            # w4b/ht43 checkpoints; qwen4 currently fetches everything. Override
-            # per host if a profile needs a different set.
+            # Default comes from the active model profile. qwen3.8-flash-next
+            # skips its unused w4b/ht43 checkpoints; qwen4-35b-a3b-ht4 currently
+            # fetches everything. Override per host if a profile needs a
+            # different set.
             default = activeProfile.exclude;
             description = ''
               Glob patterns passed to `hf download --exclude`, naming files in the
@@ -868,7 +874,7 @@ in
       description = ''
         When enabled, the weights are fetched with `hf download <repo>
         --revision <rev> --local-dir <dir>`: the first time it transfers
-        the weights this profile fetches (Qwen3.8 ~118 GiB, Qwen4 ~41 GiB; it
+        the weights this model profile fetches (Qwen3.8 ~118 GiB, Qwen4 ~41 GiB; it
         resumes when interrupted), afterwards hf-hub re-verifies existing
         files and only fetches what changed. The container therefore never
         dials out.
@@ -928,7 +934,7 @@ in
       type = lib.types.attrsOf lib.types.str;
       default = { };
       description = ''
-        Extra HALOGEN_* variables passed with -e. The active profile's
+        Extra HALOGEN_* variables passed with -e. The active model profile's
         `environment` defaults are merged in first; keys set here override them.
         See the upstream docs/FLAGS.md for what each one costs; do not copy
         shipped defaults here (a stale override silently wins once the image

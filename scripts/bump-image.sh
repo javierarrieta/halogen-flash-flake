@@ -36,7 +36,7 @@
 #   weights_noop     "true" if the revision moved but no downloaded byte did
 #   changed          "true" if either does (module.nix was patched)
 #   reason           "bump" | "tag-moved" | "none" (image-side only)
-#   exclude_changed  "true" if the qwen3 profile's exclude list was re-patched
+#   exclude_changed  "true" if the qwen3.8-flash-next profile's exclude list was re-patched
 #   download_gib     projected download (GiB) with the final exclude list
 #   excluded_gib     projected skipped size (GiB)
 #   exclude_added    count of brand-new large files auto-excluded
@@ -64,7 +64,8 @@ BODY_FILE="${BODY_FILE:-${RUNNER_TEMP:-/tmp}/halogen-bump-body.md}"
 TARGET="${TARGET:-}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
-# Only the default qwen3 weights repo is tracked. profiles.qwen4's repo and
+# Only the default qwen3.8-flash-next weights repo is tracked.
+# profiles."qwen4-35b-a3b-ht4"'s repo and
 # revision are manually pinned and intentionally untouched by this automation.
 
 # Path within GHCR's API namespace (strip the registry host).
@@ -195,7 +196,7 @@ out weights_probe "${weights_probe}"
 #
 # So the revision counts as moved only when the bytes that would actually be
 # fetched moved. "Fetched" means the files the engine reads -- *.hgn plus
-# tokenizer/ -- minus what the qwen3 profile's exclude list skips. Repo documentation
+# tokenizer/ -- minus what the qwen3.8-flash-next profile's exclude list skips. Repo documentation
 # (README.md, halogen.jpg, .gitattributes) is left out of the fingerprint: the
 # container never reads it and the server never validates it.
 #
@@ -518,7 +519,7 @@ over = dl_gib > budget
 review = "true" if (added or over or stale) else "false"
 
 if exclude_changed == "true":
-    # The helper anchors on profiles.qwen3.exclude, not options.exclude: the
+    # The helper anchors on profiles."qwen3.8-flash-next".exclude, not options.exclude: the
     # option now defaults to activeProfile.exclude and a loose regex would bind
     # to a later list default (extraRunArgs) instead.
     try:

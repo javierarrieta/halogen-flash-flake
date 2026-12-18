@@ -234,13 +234,13 @@ expect_profile_contains() {
   fi
 }
 
-P3="$(render_profile --argstr profile qwen3)"
-P4="$(render_profile --argstr profile qwen4)"
-POV="$(render_profile --argstr profile qwen3 --argstr modelsDir /srv/custom/models \
+P3="$(render_profile --argstr modelProfile "qwen3.8-flash-next")"
+P4="$(render_profile --argstr modelProfile "qwen4-35b-a3b-ht4")"
+POV="$(render_profile --argstr modelProfile "qwen3.8-flash-next" --argstr modelsDir /srv/custom/models \
   --arg download "{ repo = \"fixture/repo\"; revision = \"$REV_B\"; exclude = [ \"fixture-drop-*\" ]; }" \
   --arg environment '{ HALOGEN_KV_POOL_POSITIONS = "123456"; HALOGEN_CACHE_BRANCHES = "9"; }')"
-P4R="$(render_profile --argstr profile qwen4 --argstr modelsDir /srv/alt/models --argstr user halogen)"
-PEMPTY="$(render_profile --argstr profile qwen3 --arg download '{ revision = ""; }')"
+P4R="$(render_profile --argstr modelProfile "qwen4-35b-a3b-ht4" --argstr modelsDir /srv/alt/models --argstr user halogen)"
+PEMPTY="$(render_profile --argstr modelProfile "qwen3.8-flash-next" --arg download '{ revision = ""; }')"
 if [ -z "$P3" ] || [ -z "$P4" ] || [ -z "$POV" ] || [ -z "$P4R" ] || [ -z "$PEMPTY" ]; then
   fail "profile render failed"
 else

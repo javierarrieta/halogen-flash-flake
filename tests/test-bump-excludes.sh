@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prove scripts/bump-image.sh's shared exclude parser/patch helper targets
-# profiles.qwen3.exclude, not a later list default such as extraRunArgs.
+# profiles."qwen3.8-flash-next".exclude, not a later list default such as extraRunArgs.
 #
 # Run from the repo root: ./tests/test-bump-excludes.sh
 set -euo pipefail
@@ -20,24 +20,25 @@ from bump_excludes import patch_text, read_patterns
 
 def split_qwen3_exclude(text):
     start = text.index("profiles = {")
-    qwen3 = text.index("qwen3 = {", start)
-    qwen4 = text.find("qwen4 = {", qwen3)
+    qwen3 = text.index('"qwen3.8-flash-next" = {', start)
+    qwen4 = text.find('"qwen4-35b-a3b-ht4" = {', qwen3)
     search_end = qwen4 if qwen4 != -1 else len(text)
     section = text[qwen3:search_end]
     opening = re.search(r'^\s*exclude\s*=\s*\[', section, re.M)
-    assert opening is not None, "fixture lost profiles.qwen3.exclude"
+    assert opening is not None, 'fixture lost profiles."qwen3.8-flash-next".exclude'
     opening_at = qwen3 + opening.end() - 1
     closing = re.search(
         r'\s*\]\s*(?:/\*.*?\*/\s*)?;', text[opening_at:search_end], re.S
     )
-    assert closing is not None, "fixture lost profiles.qwen3.exclude close"
+    assert closing is not None, 'fixture lost profiles."qwen3.8-flash-next".exclude close'
     closing_at = opening_at + closing.end()
     return text[:opening_at], text[opening_at:closing_at], text[closing_at:]
 
 
 def expected_qwen3_patterns(text):
-    # Deliberately independent of the production regex: locate the qwen3
-    # profile block by its literal markers and read the exclude list inside it.
+    # Deliberately independent of the production regex: locate the
+    # qwen3.8-flash-next profile block by its literal markers and read the
+    # exclude list inside it.
     _, block, _ = split_qwen3_exclude(text)
     return re.findall(r'"([^"]*)"', block)
 
@@ -66,7 +67,7 @@ with tempfile.TemporaryDirectory() as td:
 
     actual = read_patterns(original)
     check(
-        "read parses the real qwen3 profile patterns",
+        "read parses the real qwen3.8-flash-next profile patterns",
         actual == expected,
         f"got {actual!r}, expected {expected!r}",
     )
@@ -85,9 +86,9 @@ with tempfile.TemporaryDirectory() as td:
         repr(read_patterns(patched)),
     )
     check(
-        "patch changes only the qwen3 exclude list",
+        "patch changes only the qwen3.8-flash-next exclude list",
         before_prefix == after_prefix and before_suffix == after_suffix,
-        "text outside profiles.qwen3.exclude changed",
+        "text outside the qwen3.8-flash-next exclude list changed",
     )
     check(
         "patch leaves extraRunArgs default untouched",
@@ -105,9 +106,9 @@ with tempfile.TemporaryDirectory() as td:
         repr(read_patterns(dropped)),
     )
     check(
-        "drop-only patch changes only the qwen3 exclude list",
+        "drop-only patch changes only the qwen3.8-flash-next exclude list",
         before_prefix == drop_prefix and before_suffix == drop_suffix,
-        "text outside profiles.qwen3.exclude changed",
+        "text outside the qwen3.8-flash-next exclude list changed",
     )
 
     cleared = patch_text(dropped, [])
@@ -120,9 +121,9 @@ with tempfile.TemporaryDirectory() as td:
         repr(read_patterns(cleared)),
     )
     check(
-        "clear patch changes only the qwen3 exclude list",
+        "clear patch changes only the qwen3.8-flash-next exclude list",
         before_prefix == clear_prefix and before_suffix == clear_suffix,
-        "text outside profiles.qwen3.exclude changed",
+        "text outside the qwen3.8-flash-next exclude list changed",
     )
     check(
         "clear patch leaves extraRunArgs default untouched",
@@ -152,32 +153,32 @@ with tempfile.TemporaryDirectory() as td:
         repr(read_patterns(special)),
     )
     check(
-        "special-character patch changes only the qwen3 exclude list",
+        "special-character patch changes only the qwen3.8-flash-next exclude list",
         before_prefix == special_prefix and before_suffix == special_suffix,
-        "text outside profiles.qwen3.exclude changed",
+        "text outside the qwen3.8-flash-next exclude list changed",
     )
 
     reformatted, count = re.subn(
         r'(?m)^(\s*)\];(\n\s*modelsDirSuffix = "";)',
-        r'\1] /* qwen3 close */;\2',
+        r'\1] /* qwen3.8-flash-next close */;\2',
         original,
         count=1,
     )
     check(
-        "fixture has a reformatted qwen3 closing delimiter",
-        count == 1 and "qwen4 = {" in reformatted,
-        "could not reformat qwen3 closing delimiter in fixture",
+        "fixture has a reformatted qwen3.8-flash-next closing delimiter",
+        count == 1 and '"qwen4-35b-a3b-ht4" = {' in reformatted,
+        "could not reformat qwen3.8-flash-next closing delimiter in fixture",
     )
     reformatted_before_prefix, _, reformatted_before_suffix = split_qwen3_exclude(reformatted)
     reformatted_patched = patch_text(reformatted, new_patterns)
     reformatted_after_prefix, _, reformatted_after_suffix = split_qwen3_exclude(reformatted_patched)
     check(
-        "reformatted qwen3 close does not make patch span qwen4",
+        "reformatted qwen3.8-flash-next close does not make patch span qwen4-35b-a3b-ht4",
         reformatted_before_prefix == reformatted_after_prefix
         and reformatted_before_suffix == reformatted_after_suffix
         and read_patterns(reformatted_patched) == new_patterns
-        and 'modelsDirSuffix = "-qwen4";' in reformatted_after_suffix,
-        "text outside profiles.qwen3.exclude changed or qwen4 was touched",
+        and 'modelsDirSuffix = "-qwen4-35b-a3b-ht4";' in reformatted_after_suffix,
+        "text outside profiles.\"qwen3.8-flash-next\".exclude changed or qwen4-35b-a3b-ht4 was touched",
     )
 
     unclosed = original.replace(
@@ -185,18 +186,18 @@ with tempfile.TemporaryDirectory() as td:
         '      /* missing close */\n      modelsDirSuffix = "";',
         1,
     )
-    check("fixture has an unclosed qwen3 exclude list", unclosed != original)
+    check("fixture has an unclosed qwen3.8-flash-next exclude list", unclosed != original)
     try:
         patch_text(unclosed, ["fixture-unclosed*"])
     except ValueError:
-        print("ok: unclosed qwen3 exclude anchor raises rather than spanning qwen4")
+        print("ok: unclosed qwen3.8-flash-next exclude anchor raises rather than spanning qwen4-35b-a3b-ht4")
     else:
-        raise SystemExit("FAIL: patch_text accepted an unclosed qwen3 exclude anchor")
+        raise SystemExit("FAIL: patch_text accepted an unclosed qwen3.8-flash-next exclude anchor")
 
     try:
-        read_patterns("profiles = { qwen3 = { repo = \"x\"; }; };")
+        read_patterns('profiles = { "qwen3.8-flash-next" = { repo = "x"; }; };')
     except ValueError:
-        print("ok: missing qwen3 exclude anchor raises instead of silently returning []")
+        print("ok: missing qwen3.8-flash-next exclude anchor raises instead of silently returning []")
     else:
         raise SystemExit("FAIL: read_patterns silently accepted a missing anchor")
 
