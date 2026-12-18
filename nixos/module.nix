@@ -12,9 +12,13 @@
 # and a deployed server makes no outbound connections.
 #
 # Versioned weights layout (the default, `download.toVersionedDir = true`).
-# `modelsDir` is the BASE directory, not the tree the server reads:
+# `modelsDir` is the EFFECTIVE weights directory. Its default is
+# `/var/lib/halogen/models` for `qwen38-flash-next` and
+# `/var/lib/halogen/models-<profile>` for every other profile; setting
+# `modelsDir` explicitly uses that exact path (trailing slash normalized).
+# The directory holds:
 #
-#   modelsDir/
+#   <modelsDir>/
 #   ├── .cache/                     hf metadata (survives version pruning)
 #   ├── versions/
 #   │   ├── e053f488.../            one weight tree per revision
@@ -83,16 +87,24 @@
 let
   cfg = config.services.halogenFlash;
 
-  defaultRepo = "peonist-ai/halogen-qwen3.8-flash-next";
+  # Built-in model profiles are structured data so the bump tooling and the
+  # module read the same source instead of grepping Nix source. Consumers can
+  # add or override profiles through `services.halogenFlash.profiles`.
+  builtInProfiles = builtins.fromJSON (builtins.readFile ./profiles.json);
+  defaultModelProfile = "qwen38-flash-next";
 
-  # The weights are pinned here, next to the image pin below, because they are
-  # a matched pair: this server version is only known-good with this model
-  # version. flake.lock freezes this source tree, so the string is transitively
-  # pinned exactly like the image digest is -- neither artifact's bytes live in
-  # the Nix store, the lock freezes the text that names them. Bump deliberately:
-  # a new revision makes the next sync fetch ~118 GiB. scripts/bump-image.sh
-  # reports the upstream sha.
-  defaultWeightsRevision = "3842e1096091b74d1e62c1651bc6cf88dd6e063b";
+  allProfiles = cfg.profiles;
+  activeProfile =
+    if allProfiles ? ${cfg.modelProfile} then
+      allProfiles.${cfg.modelProfile}
+    else
+      allProfiles.${defaultModelProfile};
+
+  # The option is the effective directory; derived paths use it directly.
+  modelsDir = cfg.modelsDir;
+
+  # Profile defaults are always active; explicit host environment keys win.
+  effectiveEnvironment = activeProfile.environment // cfg.environment;
 
   # Rootless runs need the setuid newuidmap/newgidmap: plain pkgs.podman
   # bundles crun/passt/etc. next to its binary, but the uid-mapping helpers
@@ -106,15 +118,15 @@ let
   # and keep the pre-versioning behaviour byte-for-byte.
   versionedActive = cfg.download.enable && cfg.download.toVersionedDir;
 
-  versionsDir = "${cfg.modelsDir}/versions";
-  currentLink = "${cfg.modelsDir}/current";
+  versionsDir = "${modelsDir}/versions";
+  currentLink = "${modelsDir}/current";
   targetRevision =
-    if cfg.download.revision != "" then cfg.download.revision else defaultWeightsRevision;
+    if cfg.download.revision != "" then cfg.download.revision else activeProfile.revision;
 
   # What the container actually mounts as /models. Constant under the
   # versioned layout (that constancy is the whole point); the raw base dir
   # otherwise.
-  mountSource = if versionedActive then currentLink else cfg.modelsDir;
+  mountSource = if versionedActive then currentLink else modelsDir;
 
   # Units that read the weights tree, and therefore have to be restarted when
   # the symlink flips. Names are spelled out rather than derived from mkRoleUnit
@@ -135,7 +147,7 @@ let
   weightsSyncScript = pkgs.writeShellScript "halogen-weights-sync" ''
     set -eu
 
-    modelsDir=${cfg.modelsDir}
+    modelsDir=${modelsDir}
     versionsDir=${versionsDir}
     currentLink=${currentLink}
     repo=${cfg.download.repo}
@@ -326,9 +338,9 @@ let
       let
         revArg = lib.optionalString (cfg.download.revision != "") " --revision '${cfg.download.revision}'";
       in
-      "${pkgs.python3Packages.huggingface-hub}/bin/hf download ${cfg.download.repo}${revArg} --local-dir '${cfg.modelsDir}'"
+      "${pkgs.python3Packages.huggingface-hub}/bin/hf download ${cfg.download.repo}${revArg} --local-dir '${modelsDir}'"
     else
-      "${pkgs.coreutils}/bin/test -d '${cfg.modelsDir}'";
+      "${pkgs.coreutils}/bin/test -d '${modelsDir}'";
 
   roleArgs =
     roleName:
@@ -343,7 +355,7 @@ let
           # (`${mountSource}/...`) does not exist inside the container namespace.
           HALOGEN_VISION_TOWER = "1";
         })
-        // cfg.environment;
+        // effectiveEnvironment;
     in
     [
       "--name"
@@ -441,7 +453,7 @@ let
   # (its storage lives under it) and XDG_RUNTIME_DIR (systemd sets neither
   # for system units with User=); root runs need neither.
   unitEnvironment = [
-    "HF_HOME=${cfg.modelsDir}/.cache"
+    "HF_HOME=${modelsDir}/.cache"
   ]
   ++ lib.optionals (cfg.user != "root") [
     "HOME=${cfg.podmanHome}"
@@ -582,7 +594,70 @@ let
 in
 {
   options.services.halogenFlash = {
-    enable = lib.mkEnableOption "halogen-flash-server, the ROCm inference server for Qwen3.8-Flash-Next on AMD Strix Halo";
+    enable = lib.mkEnableOption "halogen-flash-server, the ROCm inference server for Qwen models on AMD Strix Halo";
+
+    profiles = lib.mkOption {
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options = {
+            label = lib.mkOption {
+              type = lib.types.str;
+              default = "";
+              description = "Human-readable profile label for option documentation.";
+            };
+            repo = lib.mkOption {
+              type = lib.types.str;
+              description = "HuggingFace repo id: checkpoint, quality sidecar and tokenizer.";
+            };
+            revision = lib.mkOption {
+              type = lib.types.str;
+              description = "Pinned HuggingFace commit sha for this profile.";
+            };
+            exclude = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [ ];
+              description = "Glob patterns passed to `hf download --exclude`.";
+            };
+            environment = lib.mkOption {
+              type = lib.types.attrsOf lib.types.str;
+              default = { };
+              description = "Runtime environment defaults for this profile.";
+            };
+          };
+        }
+      );
+      default = { };
+      description = ''
+        Model profiles keyed by profile name. Built-in profiles are loaded from
+        `profiles.json`; entries here add new profiles or override individual
+        fields of a built-in. A selected profile supplies defaults for
+        `download.repo`, `download.revision`, `download.exclude`, `environment`,
+        and the default `modelsDir`.
+      '';
+    };
+
+    modelProfile = lib.mkOption {
+      type = lib.types.str;
+      default = defaultModelProfile;
+      description = ''
+        Model profile name from `services.halogenFlash.profiles`. Selects the
+        profile's weights identity (`download.repo`, `download.revision`,
+        `download.exclude`), its `environment` defaults, and the default
+        `modelsDir`.
+
+        Built-in profiles:
+        ${lib.concatMapStrings (
+          name:
+          "\n  `${name}` — ${builtInProfiles.${name}.label}: ${builtInProfiles.${name}.repo} @ ${
+            builtInProfiles.${name}.revision
+          }"
+        ) (builtins.attrNames builtInProfiles)}
+
+        Explicit `download.*`, `environment`, and `modelsDir` settings override
+        the selected profile's defaults. Only one model profile is instantiated
+        at a time, so port and GPU memory ownership stay exclusive.
+      '';
+    };
 
     user = lib.mkOption {
       type = lib.types.str;
@@ -621,7 +696,7 @@ in
 
     image = lib.mkOption {
       type = lib.types.str;
-      default = "ghcr.io/peonist-ai/halogen-flash-server:0.23.4@sha256:2a239d9f167f7e00a8de62c1b05065e11d2b98f41277b990756482cde08136d1";
+      default = "ghcr.io/peonist-ai/halogen-flash-server:0.23.6@sha256:983091a58b0f25682ee8d2cea63addfdd5469c5c0dba62723a108a51a0a1bd54";
       description = ''
         Full container-image reference for the release build. Both units in
         split mode run this one reference on purpose: an API older than the
@@ -659,8 +734,8 @@ in
         neither pullable nor present, the unit fails and retries on a
         bounded schedule (`Restart=on-failure`, 10 attempts in 10 minutes).
         The role units order after it (`After=`) but do not `Requires=` it,
-        so a pull timeout — e.g. disk IO starved by a concurrent ~112 GiB
-        weights fetch — cannot stop a server that is already running. The
+        so a pull timeout — e.g. disk IO starved by a concurrent weight-tree
+        fetch — cannot stop a server that is already running. The
         role units' own `Restart=on-failure` keeps retrying until the image
         lands, which is a loud failure the host health gate sees rather than
         a silently stale container.
@@ -678,7 +753,8 @@ in
       default = "all";
       description = ''
         all: one container running engine + OpenAI front-end (the upstream
-        quickstart shape); restarting reloads the ~115 GiB model.
+        quickstart shape); restarting reloads the active model profile's
+        weights (Qwen3.8 ~115 GiB, Qwen4 ~41 GiB).
 
         split: two units on host networking, so an API restart costs no weight
         reload; only the API port is reachable from outside, the engine stays
@@ -700,14 +776,24 @@ in
 
     modelsDir = lib.mkOption {
       type = lib.types.str;
-      default = "/var/lib/halogen/models";
+      default =
+        "/var/lib/halogen/models"
+        + lib.optionalString (cfg.modelProfile != defaultModelProfile) "-${cfg.modelProfile}";
+      apply = d: if d == "/" then "/" else lib.removeSuffix "/" d;
       example = "/opt/llm/halogen/models";
       description = ''
-        Base directory for the weights. With `download.toVersionedDir` (the
-        default) it holds `versions/<revision>/` plus a `current` symlink,
-        and the container mounts `current` as /models — so this path stays
-        constant across weight bumps. Needs ~2x the weight size of headroom
-        on a big volume during a bump (on llm01 that is /opt/llm).
+        Effective directory for the weights. By default the default profile
+        (`qwen38-flash-next`) uses `/var/lib/halogen/models` and every other
+        profile uses `/var/lib/halogen/models-<profile>`, so profiles do not
+        share weight trees. Setting `modelsDir` explicitly uses that exact path
+        for the selected profile (a trailing slash is normalized away).
+
+        With `download.toVersionedDir` (the default) this directory holds
+        `versions/<revision>/` plus a `current` symlink, and the container
+        mounts `current` as /models — so this path stays constant across weight
+        bumps. It is what downloads, ExecStartPre, mounts and tmpfiles all use.
+        Needs ~2x the weight size of headroom on a big volume during a bump (on
+        llm01 that is /opt/llm).
 
         With versioning off it is the weight tree itself, exactly as
         `hf download <repo> --local-dir` writes it.
@@ -720,18 +806,21 @@ in
           options.enable = lib.mkEnableOption "fetching the weights with huggingface-hub";
           options.repo = lib.mkOption {
             type = lib.types.str;
-            default = defaultRepo;
-            description = "HuggingFace repo id: ~115 GiB checkpoint, quality sidecar and tokenizer.";
+            default = activeProfile.repo;
+            description = "HuggingFace repo id: checkpoint, quality sidecar and tokenizer.";
           };
           options.revision = lib.mkOption {
             type = lib.types.str;
-            default = defaultWeightsRevision;
+            default = activeProfile.revision;
             example = "cd24312f5c5e671659f538ed1f489120c658901f";
             description = ''
-              HuggingFace commit sha to pin the weights to. Defaults to
-              `defaultWeightsRevision` above so the weights are as immutable as
-              the image. Setting it to "" means the repo's default branch,
-              which floats: an upstream push would swap the model underneath a
+              HuggingFace commit sha to pin the weights to. Defaults to the
+              active model profile's pinned revision so the weights are as
+              immutable as the image. Setting it to "" falls back to the active
+              model profile's revision in the versioned layout (the default). With
+              `download.toVersionedDir = false`, the unversioned `hf download`
+              omits `--revision` and floats on the repo's default branch, which
+              is dangerous: an upstream push would swap the model underneath a
               digest-pinned image with no review and no rollback path, and may
               not even match what that image expects.
             '';
@@ -740,8 +829,8 @@ in
             type = lib.types.bool;
             default = true;
             description = ''
-              Fetch into `<modelsDir>/versions/<revision>/` and point
-              `<modelsDir>/current` at the live revision, instead of pulling
+              Fetch into `modelsDir` under `versions/<revision>/` and point its
+              `current` sibling at the live revision, instead of pulling
               straight into `modelsDir`.
 
               Because the units mount `current`, a revision bump no longer
@@ -752,7 +841,7 @@ in
               while the old server keeps serving, flips the symlink, and only
               then restarts the server to load it. The deploy never waits on the
               transfer, and the window where the server is down is the weight
-              load (minutes), not the ~112 GiB transfer (hours).
+              load (minutes), not the full weight-tree transfer (hours).
 
               Superseded versions are pruned BEFORE each fetch, so the volume
               only ever needs room for two: the live tree and the one being
@@ -766,20 +855,11 @@ in
           };
           options.exclude = lib.mkOption {
             type = lib.types.listOf lib.types.str;
-            # Default matches `defaultRepo`'s unused checkpoints, so a weights
-            # bump fits the ~330 GiB volume without pulling the whole 286 GiB
-            # repo. Measured at aec9e43: these skip 173.9 GiB (w4b.hgn 115.5,
-            # ht43.hgn 53.7, w4b.overlay 2.4, w4b.overlay-speed 2.3) and keep
-            # the 112.1 GiB the engine needs (v2 + ngram + mtp + vision +
-            # tokenizer). This is a curated DENYLIST, not a required-only
-            # filter: on a weights bump, re-check the repo tree and extend it
-            # if the new revision adds another large unused checkpoint. Override
-            # per host (or set [ ] to fetch everything) if you want a different
-            # set; the patterns are harmless against a non-matching repo.
-            default = [
-              "qwen38-flash-next-w4b*"
-              "qwen38-flash-next-ht43*"
-            ];
+            # Default comes from the active model profile. qwen38-flash-next
+            # skips its unused w4b/ht43 checkpoints; qwen4-35b-a3b-ht4 currently
+            # fetches everything. Override per host if a profile needs a
+            # different set.
+            default = activeProfile.exclude;
             description = ''
               Glob patterns passed to `hf download --exclude`, naming files in the
               weights repo that must never be fetched. Patterns apply against file
@@ -793,16 +873,18 @@ in
       );
       default = {
         enable = false;
-        repo = defaultRepo;
-        revision = defaultWeightsRevision;
+        repo = activeProfile.repo;
+        revision = activeProfile.revision;
         toVersionedDir = true;
+        exclude = activeProfile.exclude;
       };
       description = ''
         When enabled, the weights are fetched with `hf download <repo>
         --revision <rev> --local-dir <dir>`: the first time it transfers
-        ~118 GiB (it resumes when interrupted), afterwards hf-hub
-        re-verifies existing files and only fetches what changed. The
-        container therefore never dials out.
+        the weights this model profile fetches (Qwen3.8 ~118 GiB, Qwen4 ~41 GiB; it
+        resumes when interrupted), afterwards hf-hub re-verifies existing
+        files and only fetches what changed. The container therefore never
+        dials out.
 
         With `toVersionedDir = true` (default) that fetch runs in its own
         `halogen-flash-weights.service` oneshot, triggered by
@@ -858,9 +940,11 @@ in
       type = lib.types.attrsOf lib.types.str;
       default = { };
       description = ''
-        Extra HALOGEN_* variables passed with -e. See the upstream docs/FLAGS.md
-        for what each one costs; do not copy shipped defaults here (a stale
-        override silently wins once the image changes).
+        Extra HALOGEN_* variables passed with -e. The active model profile's
+        `environment` defaults are merged in first; keys set here override them.
+        Profile defaults are for model-specific requirements only: do not copy
+        shipped defaults here, because a stale override silently wins once the
+        image changes. See the upstream docs/FLAGS.md for what each one costs.
       '';
     };
 
@@ -881,6 +965,26 @@ in
   # pool shared with whatever else the iGPU holds (llama-cpp-server), so this
   # and that are mutually exclusive — run one or the other at a time.
   config = lib.mkMerge ([
+    # Built-in profiles are defaults, so a host can add a profile or override a
+    # single field through `services.halogenFlash.profiles` without restating
+    # the rest of the profile.
+    {
+      services.halogenFlash.profiles = lib.mapAttrs (
+        _: profile: lib.mapAttrs (_: value: lib.mkDefault value) profile
+      ) builtInProfiles;
+      assertions = [
+        {
+          assertion = cfg.profiles ? ${cfg.modelProfile};
+          message = "services.halogenFlash.modelProfile: unknown profile `${cfg.modelProfile}`; available: ${lib.concatStringsSep ", " (builtins.attrNames cfg.profiles)}.";
+        }
+        {
+          assertion = builtins.all (name: builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*" name != null) (
+            builtins.attrNames cfg.profiles
+          );
+          message = "services.halogenFlash.profiles: profile names must be safe slugs (letters, digits, ., _, -).";
+        }
+      ];
+    }
     # Explicit unit names (no mapAttrsToList over dynamic keys): keeps the
     # merge plain attrsets, which is what the current NixOS module system
     # handles without trouble.
@@ -920,7 +1024,7 @@ in
           User = "root";
           # Same hub cache location the role units use, under the BASE dir
           # so pruning a version never throws away resumable metadata.
-          Environment = [ "HF_HOME=${cfg.modelsDir}/.cache" ];
+          Environment = [ "HF_HOME=${modelsDir}/.cache" ];
           ExecStart = weightsSyncScript;
           # A revision bump is a fresh ~112 GiB transfer.
           TimeoutStartSec = "2d";
@@ -1050,8 +1154,8 @@ in
         "d ${cfg.podmanHome} 0750 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
         # The base dir has to exist before the sync unit runs as root, and
         # Z keeps a pre-fetched tree readable by the service user.
-        "d ${cfg.modelsDir} 0755 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
-        "Z ${cfg.modelsDir} 0755 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
+        "d ${modelsDir} 0755 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
+        "Z ${modelsDir} 0755 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
       ];
     })
   ]);

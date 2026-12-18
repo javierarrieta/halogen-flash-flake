@@ -12,8 +12,8 @@
 # merges, pulls, or deploys anything: merging stays the human gate, and the
 # image still has to be `podman pull`ed on the host before a deploy uses it.
 #
-# It tracks TWO artifacts independently: the image tag/digest, and
-# `defaultWeightsRevision` (the HuggingFace checkpoint). They move on
+# It tracks TWO artifacts independently: the image tag/digest, and the
+# tracked profile's HuggingFace revision in nixos/profiles.json. They move on
 # different schedules, so a weights-only release opens a PR too rather
 # than going unnoticed until the next image bump.
 name: Bump halogen-flash-server image and weights
@@ -102,7 +102,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$BRANCH"
-          git add nixos/module.nix
+          git add nixos/module.nix nixos/profiles.json
           git commit -m "$PR_TITLE"
           git push -u origin "$BRANCH"
 
@@ -138,7 +138,7 @@ jobs:
                 echo "Weights \`${CURRENT_WEIGHTS:-unpinned}\` current."
               fi
             else
-              echo "Patched \`nixos/module.nix\`; PR opened."
+              echo "Patched \`nixos/module.nix\` / \`nixos/profiles.json\`; PR opened."
               echo
               if [ "$IMAGE_CHANGED" = "true" ]; then
                 echo "- image: \`${CURRENT}\` -> \`${NEW}\`"
@@ -189,6 +189,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: ./tests/test-no-mentions.sh
+
+      - name: Bump profile data regression
+        # The bump script reads and patches nixos/profiles.json by matching the
+        # tracked repo, not profile-name regexes in module.nix. Pure bash/python
+        # like the no-mention gate above, so it runs before the nix installer.
+        run: ./tests/test-bump-profiles.sh
 
       - uses: DeterminateSystems/nix-installer-action@v14
 
