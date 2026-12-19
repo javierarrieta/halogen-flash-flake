@@ -3,7 +3,7 @@
 # for. Tests select root for most cases and a non-root user for rootless paths.
 {
   modelProfile,
-  modelsDir ? null,
+  modelsBaseDir ? "/var/lib/halogen/models",
   download ? { },
   environment ? { },
   profiles ? { },
@@ -37,7 +37,7 @@ let
           // download;
           enableVision = true;
         }
-        // lib.optionalAttrs (modelsDir != null) { inherit modelsDir; };
+        // lib.optionalAttrs (modelsBaseDir != null) { inherit modelsBaseDir; };
       }
       (lib.mkIf (user != "root") {
         users.users.${user} = {
@@ -50,6 +50,9 @@ let
     ];
   };
   h = ev.config.services.halogenFlash;
+  normalizedBase =
+    if modelsBaseDir == null || modelsBaseDir == "/" then "" else lib.removeSuffix "/" modelsBaseDir;
+  effectiveModelsDir = "${normalizedBase}/${modelProfile}";
   role = ev.config.systemd.services.halogen-flash.serviceConfig;
   weights = ev.config.systemd.services.halogen-flash-weights.serviceConfig;
   exec = role.ExecStart;
@@ -64,20 +67,21 @@ let
   boolToString = b: if b then "true" else "false";
 in
 ''
-  MODELS_DIR=${h.modelsDir}
+  MODELS_BASE_DIR=${h.modelsBaseDir}
+  MODELS_DIR=${effectiveModelsDir}
   REPO=${h.download.repo}
   REVISION=${h.download.revision}
   TARGET_REVISION=${lib.removeSuffix "\n" targetRevision}
   EXCLUDE=${builtins.concatStringsSep "," h.download.exclude}
   EXCLUDE_COUNT=${toString (builtins.length h.download.exclude)}
-  MOUNTS_CURRENT=${boolToString (lib.hasInfix "${h.modelsDir}/current:/models:ro" exec)}
-  PRECHECK_CURRENT=${boolToString (lib.hasInfix "${h.modelsDir}/current" pre)}
-  MOUNTS_TOKENIZER=${boolToString (lib.hasInfix "${h.modelsDir}/current/tokenizer:/tokenizer:ro" exec)}
-  WEIGHTS_SYNC_DIR=${boolToString (lib.hasInfix "modelsDir=${h.modelsDir}\n" weights.ExecStart)}
-  VERSIONS_DIR=${boolToString (lib.hasInfix "versionsDir=${h.modelsDir}/versions\n" weights.ExecStart)}
-  CURRENT_LINK=${boolToString (lib.hasInfix "currentLink=${h.modelsDir}/current\n" weights.ExecStart)}
-  WEIGHTS_ENV=${boolToString (lib.hasInfix "HF_HOME=${h.modelsDir}/.cache" weightsEnv)}
-  TMPFILES_DIR=${boolToString (lib.hasInfix "d ${h.modelsDir} 0755" tmpfiles)}
+  MOUNTS_CURRENT=${boolToString (lib.hasInfix "${effectiveModelsDir}/current:/models:ro" exec)}
+  PRECHECK_CURRENT=${boolToString (lib.hasInfix "${effectiveModelsDir}/current" pre)}
+  MOUNTS_TOKENIZER=${boolToString (lib.hasInfix "${effectiveModelsDir}/current/tokenizer:/tokenizer:ro" exec)}
+  WEIGHTS_SYNC_DIR=${boolToString (lib.hasInfix "modelsDir=${effectiveModelsDir}\n" weights.ExecStart)}
+  VERSIONS_DIR=${boolToString (lib.hasInfix "versionsDir=${effectiveModelsDir}/versions\n" weights.ExecStart)}
+  CURRENT_LINK=${boolToString (lib.hasInfix "currentLink=${effectiveModelsDir}/current\n" weights.ExecStart)}
+  WEIGHTS_ENV=${boolToString (lib.hasInfix "HF_HOME=${effectiveModelsDir}/.cache" weightsEnv)}
+  TMPFILES_DIR=${boolToString (lib.hasInfix "d ${effectiveModelsDir} 0755" tmpfiles)}
   RUNTIME_DIR=${boolToString (lib.hasInfix "d /run/user/1000 0700 halogen" tmpfiles)}
   HAS_KV_POOL=${boolToString (lib.hasInfix "HALOGEN_KV_POOL_POSITIONS=" exec)}
   HAS_CACHE_BRANCHES=${boolToString (lib.hasInfix "HALOGEN_CACHE_BRANCHES=" exec)}

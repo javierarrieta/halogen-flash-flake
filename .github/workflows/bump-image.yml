@@ -213,7 +213,8 @@ jobs:
                   # below -- it does not exist in the default config, which
                   # is exactly how a broken unit escaped this job before.
                   { services.halogenFlash.enable = true;
-                    services.halogenFlash.pull.enable = true; }
+                    services.halogenFlash.pull.enable = true;
+                    services.halogenFlash.modelsBaseDir = "/var/lib/halogen/models"; }
                 ];
               };
             in eval.config.services.halogenFlash.image
@@ -244,6 +245,7 @@ jobs:
                     ./nixos/module.nix
                     { services.halogenFlash.enable = true;
                       services.halogenFlash.pull.enable = true;
+                      services.halogenFlash.modelsBaseDir = "/var/lib/halogen/models";
                       services.halogenFlash.mode = \"$1\"; }
                   ];
                 };

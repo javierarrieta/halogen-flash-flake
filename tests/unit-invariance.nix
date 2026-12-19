@@ -28,6 +28,7 @@ let
         services.halogenFlash = {
           enable = true;
           mode = mode;
+          modelsBaseDir = "/var/lib/halogen/models";
           download.enable = true;
           download.revision = rev;
         };

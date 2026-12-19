@@ -187,7 +187,7 @@ for mode in all split; do
 done
 
 # 10. Model profiles: selecting a profile carries its weights identity, env
-#     defaults, and profile-specific default modelsDir; explicit host settings
+#     defaults, and profile-specific models directory; explicit host settings
 #     win; custom profiles and per-field overrides merge through the option.
 render_profile() {
   local out rc=0 err
@@ -234,10 +234,10 @@ expect_profile_contains() {
 
 P3="$(render_profile --argstr modelProfile "qwen38-flash-next")"
 P4="$(render_profile --argstr modelProfile "qwen4-35b-a3b-ht4")"
-POV="$(render_profile --argstr modelProfile "qwen38-flash-next" --argstr modelsDir /srv/custom/models \
+POV="$(render_profile --argstr modelProfile "qwen38-flash-next" --argstr modelsBaseDir /srv/custom/models \
   --arg download "{ repo = \"fixture/repo\"; revision = \"$REV_B\"; exclude = [ \"fixture-drop-*\" ]; }" \
   --arg environment '{ HALOGEN_KV_POOL_POSITIONS = "123456"; HALOGEN_CACHE_BRANCHES = "9"; }')"
-P4R="$(render_profile --argstr modelProfile "qwen4-35b-a3b-ht4" --argstr modelsDir /srv/alt/models/ --argstr user halogen)"
+P4R="$(render_profile --argstr modelProfile "qwen4-35b-a3b-ht4" --argstr modelsBaseDir /srv/alt/models/ --argstr user halogen)"
 PEMPTY="$(render_profile --argstr modelProfile "qwen38-flash-next" --arg download '{ revision = ""; }')"
 PCUSTOM="$(render_profile --argstr modelProfile "fixture-model" \
   --arg profiles '{ "fixture-model" = { label = "Fixture"; repo = "fixture/repo"; revision = "cccccccccccccccccccccccccccccccccccccccc"; exclude = [ "fixture-drop-*" ]; environment = { HALOGEN_KV_POOL_POSITIONS = "111"; HALOGEN_CACHE_BRANCHES = "2"; }; }; }')"
@@ -250,7 +250,7 @@ else
   p4rev="$(profile_value REVISION "$P4")"
   p3count="$(profile_value EXCLUDE_COUNT "$P3")"
 
-  expect_profile_value qwen3 "$P3" MODELS_DIR /var/lib/halogen/models
+  expect_profile_value qwen3 "$P3" MODELS_DIR /var/lib/halogen/models/qwen38-flash-next
   expect_profile_value qwen3 "$P3" REPO peonist-ai/halogen-qwen3.8-flash-next
   expect_profile_value qwen3 "$P3" MOUNTS_CURRENT true
   expect_profile_value qwen3 "$P3" PRECHECK_CURRENT true
@@ -275,7 +275,7 @@ else
     fail "qwen3: profile exclude count expected 2, got '$p3count'"
   fi
 
-  expect_profile_value qwen4 "$P4" MODELS_DIR /var/lib/halogen/models-qwen4-35b-a3b-ht4
+  expect_profile_value qwen4 "$P4" MODELS_DIR /var/lib/halogen/models/qwen4-35b-a3b-ht4
   expect_profile_value qwen4 "$P4" REPO peonist-ai/halogen-qwen4-35b-a3b-ht4
   expect_profile_value qwen4 "$P4" EXCLUDE_COUNT 0
   expect_profile_value qwen4 "$P4" MOUNTS_CURRENT true
@@ -301,7 +301,7 @@ else
     fail "qwen3 and qwen4 revisions are not distinct"
   fi
 
-  expect_profile_value override "$POV" MODELS_DIR /srv/custom/models
+  expect_profile_value override "$POV" MODELS_DIR /srv/custom/models/qwen38-flash-next
   expect_profile_value override "$POV" REPO fixture/repo
   expect_profile_value override "$POV" REVISION "$REV_B"
   expect_profile_value override "$POV" TARGET_REVISION "$REV_B"
@@ -319,7 +319,8 @@ else
   expect_profile_contains override "$POV" "HALOGEN_KV_POOL_POSITIONS=123456"
   expect_profile_contains override "$POV" "HALOGEN_CACHE_BRANCHES=9"
 
-  expect_profile_value qwen4-rootless "$P4R" MODELS_DIR /srv/alt/models
+  expect_profile_value qwen4-rootless "$P4R" MODELS_DIR /srv/alt/models/qwen4-35b-a3b-ht4
+expect_profile_value qwen4-rootless "$P4R" MODELS_BASE_DIR /srv/alt/models
   expect_profile_value qwen4-rootless "$P4R" REPO peonist-ai/halogen-qwen4-35b-a3b-ht4
   expect_profile_value qwen4-rootless "$P4R" REVISION "$p4rev"
   expect_profile_value qwen4-rootless "$P4R" MOUNTS_CURRENT true
@@ -339,7 +340,7 @@ else
   expect_profile_value revision-empty "$PEMPTY" REVISION ""
   expect_profile_value revision-empty "$PEMPTY" TARGET_REVISION "$p3rev"
 
-  expect_profile_value custom "$PCUSTOM" MODELS_DIR /var/lib/halogen/models-fixture-model
+  expect_profile_value custom "$PCUSTOM" MODELS_DIR /var/lib/halogen/models/fixture-model
   expect_profile_value custom "$PCUSTOM" REPO fixture/repo
   expect_profile_value custom "$PCUSTOM" REVISION cccccccccccccccccccccccccccccccccccccccc
   expect_profile_value custom "$PCUSTOM" TARGET_REVISION cccccccccccccccccccccccccccccccccccccccc
@@ -354,11 +355,19 @@ else
   expect_profile_contains custom "$PCUSTOM" "HALOGEN_CACHE_BRANCHES=2"
   expect_profile_value custom "$PCUSTOM" VISION true
 
-  expect_profile_value override-profile "$POVER" MODELS_DIR /var/lib/halogen/models-qwen4-35b-a3b-ht4
+  expect_profile_value override-profile "$POVER" MODELS_DIR /var/lib/halogen/models/qwen4-35b-a3b-ht4
   expect_profile_value override-profile "$POVER" REPO peonist-ai/halogen-qwen4-35b-a3b-ht4
   expect_profile_value override-profile "$POVER" REVISION dddddddddddddddddddddddddddddddddddddddd
   expect_profile_value override-profile "$POVER" TARGET_REVISION dddddddddddddddddddddddddddddddddddddddd
   expect_profile_value override-profile "$POVER" MOUNTS_CURRENT true
+fi
+
+# 11. modelsBaseDir is required: omitting it must fail evaluation.
+MISSING="$(nix-instantiate --eval --raw --expr 'import ./tests/profile-render.nix { modelProfile = "qwen38-flash-next"; modelsBaseDir = null; }' 2>&1 || true)"
+if printf '%s\n' "$MISSING" | grep -q 'modelsBaseDir'; then
+  ok "modelsBaseDir is required"
+else
+  fail "modelsBaseDir should be required when omitted"
 fi
 
 exit "$status"

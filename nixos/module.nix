@@ -12,13 +12,13 @@
 # and a deployed server makes no outbound connections.
 #
 # Versioned weights layout (the default, `download.toVersionedDir = true`).
-# `modelsDir` is the EFFECTIVE weights directory. Its default is
-# `/var/lib/halogen/models` for `qwen38-flash-next` and
-# `/var/lib/halogen/models-<profile>` for every other profile; setting
-# `modelsDir` explicitly uses that exact path (trailing slash normalized).
-# The directory holds:
+# `modelsBaseDir` is REQUIRED. The effective weights directory is
+# `<modelsBaseDir>/<modelProfile>`; every profile gets its own subdirectory,
+# so switching profiles never shares or rewrites another profile's tree, and
+# a trailing slash on the base is normalized away. The effective directory
+# holds:
 #
-#   <modelsDir>/
+#   <modelsBaseDir>/<modelProfile>/
 #   ├── .cache/                     hf metadata (survives version pruning)
 #   ├── versions/
 #   │   ├── e053f488.../            one weight tree per revision
@@ -100,8 +100,10 @@ let
     else
       allProfiles.${defaultModelProfile};
 
-  # The option is the effective directory; derived paths use it directly.
-  modelsDir = cfg.modelsDir;
+  # The required base directory; the effective weights path is per profile,
+  # so two profiles never share a weight tree.
+  modelsBaseDir = if cfg.modelsBaseDir == "/" then "" else cfg.modelsBaseDir;
+  modelsDir = "${modelsBaseDir}/${cfg.modelProfile}";
 
   # Profile defaults are always active; explicit host environment keys win.
   effectiveEnvironment = activeProfile.environment // cfg.environment;
@@ -632,7 +634,7 @@ in
         `profiles.json`; entries here add new profiles or override individual
         fields of a built-in. A selected profile supplies defaults for
         `download.repo`, `download.revision`, `download.exclude`, `environment`,
-        and the default `modelsDir`.
+        and selects the models subdirectory `<modelsBaseDir>/<modelProfile>`.
       '';
     };
 
@@ -642,8 +644,8 @@ in
       description = ''
         Model profile name from `services.halogenFlash.profiles`. Selects the
         profile's weights identity (`download.repo`, `download.revision`,
-        `download.exclude`), its `environment` defaults, and the default
-        `modelsDir`.
+        `download.exclude`), its `environment` defaults, and the weights
+        directory `<modelsBaseDir>/<modelProfile>`.
 
         Built-in profiles:
         ${lib.concatMapStrings (
@@ -653,9 +655,9 @@ in
           }"
         ) (builtins.attrNames builtInProfiles)}
 
-        Explicit `download.*`, `environment`, and `modelsDir` settings override
-        the selected profile's defaults. Only one model profile is instantiated
-        at a time, so port and GPU memory ownership stay exclusive.
+        Explicit `download.*` and `environment` settings override the selected
+        profile's defaults. Only one model profile is instantiated at a time,
+        so port and GPU memory ownership stay exclusive.
       '';
     };
 
@@ -672,7 +674,8 @@ in
         (podmanHome) — it must be pulled BY that user, a root `podman pull`
         does not help. The user needs render/video group access for /dev/kfd
         + /dev/dri; the module handles linger, subuid/subgid range
-        allocation and ownership of modelsDir/podmanHome (tmpfiles).
+        allocation and ownership of the effective models directory/podmanHome
+        (tmpfiles).
 
         The weights sync unit always runs as root regardless of this option,
         because it has to restart the server units once a new tree lands.
@@ -774,26 +777,21 @@ in
       description = "Engine port on host loopback in split mode (never published).";
     };
 
-    modelsDir = lib.mkOption {
+    modelsBaseDir = lib.mkOption {
       type = lib.types.str;
-      default =
-        "/var/lib/halogen/models"
-        + lib.optionalString (cfg.modelProfile != defaultModelProfile) "-${cfg.modelProfile}";
-      apply = d: if d == "/" then "/" else lib.removeSuffix "/" d;
       example = "/opt/llm/halogen/models";
+      apply = d: if d == "/" then "/" else lib.removeSuffix "/" d;
       description = ''
-        Effective directory for the weights. By default the default profile
-        (`qwen38-flash-next`) uses `/var/lib/halogen/models` and every other
-        profile uses `/var/lib/halogen/models-<profile>`, so profiles do not
-        share weight trees. Setting `modelsDir` explicitly uses that exact path
-        for the selected profile (a trailing slash is normalized away).
+        Required base directory for the weights. The effective models
+        directory is `<modelsBaseDir>/<modelProfile>`, so each profile has a
+        private weight tree and switching profiles never shares or re-downloads
+        another profile's weights. A trailing slash is normalized away.
 
-        With `download.toVersionedDir` (the default) this directory holds
-        `versions/<revision>/` plus a `current` symlink, and the container
+        With `download.toVersionedDir` (the default) the effective directory
+        holds `versions/<revision>/` plus a `current` symlink, and the container
         mounts `current` as /models — so this path stays constant across weight
-        bumps. It is what downloads, ExecStartPre, mounts and tmpfiles all use.
-        Needs ~2x the weight size of headroom on a big volume during a bump (on
-        llm01 that is /opt/llm).
+        bumps. Needs ~2x the weight size of headroom on a big volume during a
+        bump (on llm01 that is /opt/llm).
 
         With versioning off it is the weight tree itself, exactly as
         `hf download <repo> --local-dir` writes it.
@@ -829,9 +827,10 @@ in
             type = lib.types.bool;
             default = true;
             description = ''
-              Fetch into `modelsDir` under `versions/<revision>/` and point its
-              `current` sibling at the live revision, instead of pulling
-              straight into `modelsDir`.
+              Fetch into the effective models directory under
+              `versions/<revision>/` and point its `current` sibling at the live
+              revision, instead of pulling straight into the effective models
+              directory.
 
               Because the units mount `current`, a revision bump no longer
               changes the server units at all. The switch writes the revision to
@@ -849,8 +848,9 @@ in
               file (or pointing `current` at the older tree) and letting the
               path unit act.
 
-              Set false for the original behaviour (fetch into `modelsDir` in
-              the role unit's ExecStartPre, which blocks startup).
+              Set false for the original behaviour (fetch into the effective
+              models directory in the role unit's ExecStartPre, which blocks
+              startup).
             '';
           };
           options.exclude = lib.mkOption {
@@ -902,7 +902,8 @@ in
         downstream).
 
         When disabled, provision the directory yourself (`hf download ...
-        --local-dir <modelsDir>` by hand) — a plain `test -d` runs instead.
+        --local-dir <modelsBaseDir>/<modelProfile>` by hand) — a plain
+        `test -d` runs instead.
       '';
     };
 
