@@ -245,7 +245,7 @@ jobs:
                     ./nixos/module.nix
                     { services.halogenFlash.enable = true;
                       services.halogenFlash.pull.enable = true;
-                      services.halogenFlash.modelsBaseDir = "/var/lib/halogen/models";
+                      services.halogenFlash.modelsBaseDir = \"/var/lib/halogen/models\";
                       services.halogenFlash.mode = \"$1\"; }
                   ];
                 };
