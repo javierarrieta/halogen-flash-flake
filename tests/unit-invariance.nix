@@ -94,5 +94,9 @@ in
   ${dumpSection "PATH_CFG" pathCfg}
   ${roleDump}
   ### ETC
-  ETC_TARGET=${ev.config.environment.etc."halogen-flash/target-revision".text or "<none>"}
+  ETC_TARGET=${
+    builtins.replaceStrings [ "\n" ] [ "\\n" ] (
+      ev.config.environment.etc."halogen-flash/target-revision".text or "<none>"
+    )
+  }
 ''

@@ -301,5 +301,11 @@ jobs:
         # ${targetRevision} into a unit would restart the engine in prod.
         run: ./tests/test-unit-invariance.sh
 
+      - name: Weights sync migration guard
+        # Renders the generated weights-sync script and runs it against temp
+        # trees with stubbed hf/systemctl, proving the migration guard refuses
+        # instead of duplicating or deleting legacy weights.
+        run: ./tests/test-weights-guard.sh
+
       - name: Flake check
         run: nix flake check --no-build

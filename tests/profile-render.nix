@@ -2,7 +2,7 @@
 # on; optional host overrides) and flatten the values the profile is responsible
 # for. Tests select root for most cases and a non-root user for rootless paths.
 {
-  modelProfile,
+  modelProfile ? "qwen38-flash-next",
   modelsBaseDir ? "/var/lib/halogen/models",
   download ? { },
   environment ? { },
@@ -12,6 +12,8 @@
 let
   lib = import (toString <nixpkgs> + "/lib");
   mod = import ../nixos/module.nix;
+  builtInProfiles = builtins.fromJSON (builtins.readFile ../nixos/profiles.json);
+  builtInEntry = builtInProfiles.${modelProfile} or null;
   ev = import (toString <nixpkgs> + "/nixos/lib/eval-config.nix") {
     system = "x86_64-linux";
     modules = [
@@ -50,41 +52,87 @@ let
     ];
   };
   h = ev.config.services.halogenFlash;
-  normalizedBase =
-    if modelsBaseDir == null || modelsBaseDir == "/" then "" else lib.removeSuffix "/" modelsBaseDir;
-  effectiveModelsDir = "${normalizedBase}/${modelProfile}";
+  weightsService = ev.config.systemd.services.halogen-flash-weights or { };
+  weights = weightsService.serviceConfig or { };
+  weightsScript = weights.ExecStart or "";
   role = ev.config.systemd.services.halogen-flash.serviceConfig;
-  weights = ev.config.systemd.services.halogen-flash-weights.serviceConfig;
   exec = role.ExecStart;
   pre = builtins.concatStringsSep " " role.ExecStartPre;
-  weightsEnv = builtins.concatStringsSep " " weights.Environment;
+  weightsEnv = builtins.concatStringsSep " " (weights.Environment or [ ]);
   tmpfiles = builtins.concatStringsSep "\n" ev.config.systemd.tmpfiles.rules;
-  targetRevision =
+
+  scriptLines = lib.splitString "\n" weightsScript;
+  scriptValue =
+    key:
+    builtins.unsafeDiscardStringContext (
+      lib.removePrefix "${key}=" (lib.findFirst (line: lib.hasPrefix "${key}=" line) "" scriptLines)
+    );
+  actualModelsDir =
+    let
+      fromScript = scriptValue "modelsDir";
+    in
+    if fromScript != "" then
+      fromScript
+    else
+      "${if h.modelsBaseDir == "/" then "" else h.modelsBaseDir}/${modelProfile}";
+
+  targetIntent =
     if ev.config.environment.etc ? "halogen-flash/target-revision" then
       ev.config.environment.etc."halogen-flash/target-revision".text
     else
       "";
+  targetLines = lib.splitString "\n" targetIntent;
+  targetValue =
+    prefix: lib.removePrefix prefix (lib.findFirst (line: lib.hasPrefix prefix line) "" targetLines);
+
+  # Read assertion booleans without forcing every message: NixOS includes
+  # assertions whose message expressions only evaluate when their assertion is
+  # false (and are unrelated to this module). Ignore unrelated failures and
+  # report only module-prefixed false assertions.
+  moduleAssertionsOk =
+    !(builtins.any (
+      a:
+      if a.assertion then
+        false
+      else
+        let
+          message = a.message;
+        in
+        builtins.isString message && lib.hasPrefix "services.halogenFlash" message
+    ) ev.config.assertions);
+
+  builtInRepo = if builtInEntry == null then "" else builtInEntry.repo or "";
+  builtInRevision = if builtInEntry == null then "" else builtInEntry.revision or "";
+  builtInExclude =
+    if builtInEntry == null then "" else lib.concatStringsSep "," (builtInEntry.exclude or [ ]);
+
   boolToString = b: if b then "true" else "false";
 in
 ''
   MODELS_BASE_DIR=${h.modelsBaseDir}
-  MODELS_DIR=${effectiveModelsDir}
+  MODELS_DIR=${actualModelsDir}
   REPO=${h.download.repo}
   REVISION=${h.download.revision}
-  TARGET_REVISION=${lib.removeSuffix "\n" targetRevision}
+  TARGET_PROFILE=${targetValue "profile="}
+  TARGET_REVISION=${targetValue "revision="}
   EXCLUDE=${builtins.concatStringsSep "," h.download.exclude}
   EXCLUDE_COUNT=${toString (builtins.length h.download.exclude)}
-  MOUNTS_CURRENT=${boolToString (lib.hasInfix "${effectiveModelsDir}/current:/models:ro" exec)}
-  PRECHECK_CURRENT=${boolToString (lib.hasInfix "${effectiveModelsDir}/current" pre)}
-  MOUNTS_TOKENIZER=${boolToString (lib.hasInfix "${effectiveModelsDir}/current/tokenizer:/tokenizer:ro" exec)}
-  WEIGHTS_SYNC_DIR=${boolToString (lib.hasInfix "modelsDir=${effectiveModelsDir}\n" weights.ExecStart)}
-  VERSIONS_DIR=${boolToString (lib.hasInfix "versionsDir=${effectiveModelsDir}/versions\n" weights.ExecStart)}
-  CURRENT_LINK=${boolToString (lib.hasInfix "currentLink=${effectiveModelsDir}/current\n" weights.ExecStart)}
-  WEIGHTS_ENV=${boolToString (lib.hasInfix "HF_HOME=${effectiveModelsDir}/.cache" weightsEnv)}
-  TMPFILES_DIR=${boolToString (lib.hasInfix "d ${effectiveModelsDir} 0755" tmpfiles)}
+  BUILTIN_REPO=${builtInRepo}
+  BUILTIN_REVISION=${builtInRevision}
+  BUILTIN_EXCLUDE=${builtInExclude}
+  ASSERTIONS_OK=${boolToString moduleAssertionsOk}
+  MOUNTS_CURRENT=${boolToString (lib.hasInfix "${actualModelsDir}/current:/models:ro" exec)}
+  PRECHECK_CURRENT=${boolToString (lib.hasInfix "${actualModelsDir}/current" pre)}
+  MOUNTS_TOKENIZER=${boolToString (lib.hasInfix "${actualModelsDir}/current/tokenizer:/tokenizer:ro" exec)}
+  WEIGHTS_SYNC_DIR=${boolToString (lib.hasInfix "modelsDir=${actualModelsDir}\n" weightsScript)}
+  VERSIONS_DIR=${boolToString (lib.hasInfix "versionsDir=${actualModelsDir}/versions\n" weightsScript)}
+  CURRENT_LINK=${boolToString (lib.hasInfix "currentLink=${actualModelsDir}/current\n" weightsScript)}
+  WEIGHTS_ENV=${boolToString (lib.hasInfix "HF_HOME=${actualModelsDir}/.cache" weightsEnv)}
+  TMPFILES_DIR=${boolToString (lib.hasInfix "d ${actualModelsDir} 0755" tmpfiles)}
   RUNTIME_DIR=${boolToString (lib.hasInfix "d /run/user/1000 0700 halogen" tmpfiles)}
   HAS_KV_POOL=${boolToString (lib.hasInfix "HALOGEN_KV_POOL_POSITIONS=" exec)}
   HAS_CACHE_BRANCHES=${boolToString (lib.hasInfix "HALOGEN_CACHE_BRANCHES=" exec)}
   VISION=${boolToString (lib.hasInfix "HALOGEN_VISION_TOWER=1" exec)}
+  PRECHECK=${pre}
   EXEC_START=${exec}
 ''

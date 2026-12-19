@@ -41,6 +41,68 @@ services.halogenFlash = {
 
 Then `nixos-rebuild switch`. The **first start of a profile takes hours** (Qwen3.8 ~118 GiB, Qwen4 ~41 GiB, resumable); the OpenAI-compatible endpoint is at `http://<host>:8731/v1`, `/health` reports both versions and supported features. Changing `modelProfile` switches the unit to the selected model profile; the flake builds the effective directory as `<modelsBaseDir>/<modelProfile>`, so each profile keeps its own weight tree automatically.
 
+### Migrating from `modelsDir`
+
+`modelsDir` was replaced by the required `modelsBaseDir`; the effective weights directory moved from `<modelsDir>` to `<modelsBaseDir>/<modelProfile>`. Existing hosts must rename the option and move/reuse the existing tree under the profile subdirectory. If the old tree is left at the base level, the versioned sync unit (when `download.enable = true` and `download.toVersionedDir = true`) refuses to fetch a duplicate weights copy until it is moved; with `download.toVersionedDir = false` or `download.enable = false` there is no sync-unit guard, so move the old tree before switching.
+
+`<revision>` below is the active profile's pinned `revision` in `nixos/profiles.json` (or your configured `download.revision`). For an existing versioned tree, use the basename of the old `current` symlink target instead, even if it differs from the newly pinned revision, so the moved tree stays live.
+
+**Versioned layout (`download.toVersionedDir = true`, the default):**
+
+```bash
+base=/opt/llm/halogen/models   # old modelsDir, now modelsBaseDir
+profile=qwen38-flash-next      # active modelProfile
+target="$base/$profile"
+revision="$(basename "$(readlink "$base/current")")"
+
+mkdir -p "$target/versions"
+mv "$base/versions"/* "$target/versions"/
+rmdir "$base/versions" 2>/dev/null || true
+if [ -d "$base/.cache" ]; then
+  mkdir -p "$target/.cache"
+  cp -a "$base/.cache/." "$target/.cache/" && rm -rf "$base/.cache"
+fi
+ln -sfn "$target/versions/$revision" "$target/current"
+rm -f "$base/current"
+```
+
+**Unversioned layout (`download.toVersionedDir = false`):**
+
+```bash
+base=/opt/llm/halogen/models   # old modelsDir, now modelsBaseDir
+profile=qwen38-flash-next      # active modelProfile
+target="$base/$profile"
+
+mkdir -p "$target"
+shopt -s dotglob nullglob
+for item in "$base"/*; do
+  [ "$item" = "$target" ] || mv "$item" "$target"/
+done
+shopt -u dotglob nullglob
+```
+
+**Pre-versioning flat weights (no old `current` symlink, versioned layout):**
+
+```bash
+base=/opt/llm/halogen/models   # old modelsDir, now modelsBaseDir
+profile=qwen38-flash-next      # active modelProfile
+target="$base/$profile"
+revision="<pinned-revision>"    # active profile's revision in nixos/profiles.json or download.revision
+
+mkdir -p "$target/versions/$revision"
+mv "$base"/*.hgn "$target/versions/$revision"/
+[ ! -d "$base/tokenizer" ] || mv "$base/tokenizer" "$target/versions/$revision"/
+if [ -d "$base/.cache" ]; then
+  mkdir -p "$target/.cache"
+  cp -a "$base/.cache/." "$target/.cache/" && rm -rf "$base/.cache"
+fi
+ln -sfn "$target/versions/$revision" "$target/current"
+# (or set download.toVersionedDir = false and move the flat files/tokenizer
+# directly into "$target" as in the unversioned layout above)
+```
+
+When `download.enable = true` and `download.toVersionedDir = true` and the profile's `current` symlink does not exist yet, the weights sync unit refuses to fetch a duplicate weights copy if it finds flat `.hgn` files in the base directory or a base-level `current`/`versions` layout. With `download.toVersionedDir = false` there is no versioned sync unit or guard; with `download.enable = false` the role units mount `<modelsBaseDir>/<modelProfile>` directly and there is no guard either. Move the old tree before switching in both cases.
+
 ### Modes
 
 | mode | shape | restart cost |

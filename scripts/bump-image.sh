@@ -152,7 +152,8 @@ out digest "${digest}"
 # --- 4. weights: current pin and upstream HEAD ------------------------------
 # Read and queried BEFORE any up-to-date decision, so a weights-only release
 # is never short-circuited by an unchanged image.
-cur_weights="$(python3 - "${PROFILES_FILE}" "${WEIGHTS_REPO}" "${SCRIPT_DIR}" <<'PY'
+w_err="$(mktemp)"
+if ! cur_weights="$(python3 - "${PROFILES_FILE}" "${WEIGHTS_REPO}" "${SCRIPT_DIR}" 2>"${w_err}" <<'PY'
 import sys
 
 sys.dont_write_bytecode = True
@@ -161,7 +162,13 @@ from bump_profiles import read_revision
 
 print(read_revision(sys.argv[1], sys.argv[2]))
 PY
-)"
+)"; then
+  rev_err="$(awk 'NF { last = $0 } END { print last }' "${w_err}" 2>/dev/null || true)"
+  echo "::error::could not read tracked profile revision for ${WEIGHTS_REPO}: ${rev_err}" >&2
+  rm -f "${w_err}"
+  exit 1
+fi
+rm -f "${w_err}"
 out current_weights "${cur_weights}"
 
 hf_json="$(curl -fsSL --retry 2 \
@@ -389,7 +396,8 @@ fi
 # Rewrite the tracked profile's revision to the upstream sha we just read.
 # The helper refuses to patch if the repo does not identify exactly one profile.
 if [ "${weights_changed}" = "true" ]; then
-python3 - "${PROFILES_FILE}" "${WEIGHTS_REPO}" "${new_weights}" "${SCRIPT_DIR}" <<'PY'
+patch_err="$(mktemp)"
+if ! python3 - "${PROFILES_FILE}" "${WEIGHTS_REPO}" "${new_weights}" "${SCRIPT_DIR}" 2>"${patch_err}" <<'PY'
 import sys
 
 sys.dont_write_bytecode = True
@@ -399,6 +407,13 @@ from bump_profiles import patch_revision
 patch_revision(sys.argv[1], sys.argv[2], sys.argv[3])
 print(f"patched profile for {sys.argv[2]} -> {sys.argv[3]}")
 PY
+then
+  rev_err="$(awk 'NF { last = $0 } END { print last }' "${patch_err}" 2>/dev/null || true)"
+  echo "::error::could not patch tracked profile revision for ${WEIGHTS_REPO}: ${rev_err}" >&2
+  rm -f "${patch_err}"
+  exit 1
+fi
+rm -f "${patch_err}"
 fi
 
 out changed "true"

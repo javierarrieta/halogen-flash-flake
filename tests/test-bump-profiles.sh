@@ -147,3 +147,96 @@ check(
     "options.exclude" not in script and "profiles.\"qwen3.8-flash-next\"" not in script,
 )
 PY
+
+# Run the real bump script against fixtures with a stub curl in PATH, proving
+# the embedded helper invocations wire argv correctly and error paths are loud.
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/bin"
+new_rev="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+export STUB_NEW_REV="$new_rev"
+cat > "$tmp/bin/curl" <<'SH'
+#!/usr/bin/env bash
+url=""
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-o" ]; then
+    out="$arg"
+  fi
+  prev="$arg"
+  case "$arg" in
+    http://*|https://*) url="$arg" ;;
+  esac
+done
+case "$url" in
+  *"/token?scope="*) payload='{"token":"stub"}' ;;
+  *"/tags/list"*) payload='{"tags":["0.23.6"]}' ;;
+  *"/manifests/"*) payload='' ;;
+  *"/tree/"*) payload='[]' ;;
+  *"huggingface.co/api/models/"*) payload="{\"sha\":\"${STUB_NEW_REV}\",\"lastModified\":\"2026-01-01T00:00:00Z\"}" ;;
+  *) payload='{}' ;;
+esac
+if [ -n "$out" ]; then
+  printf '%s\n' "$payload" > "$out"
+else
+  printf '%s\n' "$payload"
+fi
+SH
+chmod +x "$tmp/bin/curl"
+
+printf '{"p": {"repo": "other/repo", "revision": "x"}}\n' > "$tmp/missing-profiles.json"
+set +e
+missing_out="$(PATH="$tmp/bin:$PATH" \
+  PROFILES_FILE="$tmp/missing-profiles.json" \
+  BODY_FILE="$tmp/missing-body.md" \
+  TARGET=0.23.6 \
+  WEIGHTS_REPO=peonist-ai/halogen-qwen3.8-flash-next \
+  ./scripts/bump-image.sh 2>&1)"
+missing_rc=$?
+set -e
+if [ "$missing_rc" -ne 0 ] \
+   && printf '%s\n' "$missing_out" | grep -qF '::error::could not read tracked profile revision' \
+   && ! printf '%s\n' "$missing_out" | grep -q 'Traceback (most recent call last)'; then
+  echo "ok: missing tracked profile exits with a clear error, no traceback"
+else
+  echo "FAIL: missing tracked profile error path (rc=$missing_rc): $missing_out" >&2
+  exit 1
+fi
+
+cp nixos/profiles.json "$tmp/profiles.json"
+set +e
+bump_out="$(PATH="$tmp/bin:$PATH" \
+  PROFILES_FILE="$tmp/profiles.json" \
+  BODY_FILE="$tmp/body.md" \
+  TARGET=0.23.6 \
+  WEIGHTS_REPO=peonist-ai/halogen-qwen3.8-flash-next \
+  ./scripts/bump-image.sh 2>&1)"
+bump_rc=$?
+set -e
+if [ "$bump_rc" -eq 0 ] \
+   && printf '%s\n' "$bump_out" | grep -qF 'weights_changed=true' \
+   && printf '%s\n' "$bump_out" | grep -qF 'exclude_changed=true' \
+   && [ -s "$tmp/body.md" ]; then
+  echo "ok: weights-only fixture bump exits 0 and writes PR body"
+else
+  echo "FAIL: weights-only fixture bump (rc=$bump_rc): $bump_out" >&2
+  exit 1
+fi
+
+python3 - "$tmp/profiles.json" "$new_rev" <<'PY'
+import json
+import sys
+
+path, new_rev = sys.argv[1], sys.argv[2]
+profiles = json.load(open(path, encoding="utf-8"))
+tracked = profiles["qwen38-flash-next"]
+other = profiles["qwen4-35b-a3b-ht4"]
+if tracked["revision"] != new_rev:
+    raise SystemExit(f"FAIL: tracked revision not patched: {tracked['revision']}")
+if tracked["exclude"] != []:
+    raise SystemExit(f"FAIL: tracked exclude not re-derived: {tracked['exclude']}")
+if other["revision"] != "fd1c9c83f45e645564ea18b8c151ad33f199d89d":
+    raise SystemExit(f"FAIL: other profile revision changed: {other['revision']}")
+print("ok: weights-only bump patched temp profiles copy only")
+PY
