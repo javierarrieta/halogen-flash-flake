@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Read and patch built-in model profile data in nixos/profiles.json.
 
-The bump tooling tracks a weights repo, not a profile name: it finds the profile
-whose `repo` matches WEIGHTS_REPO. That keeps renames and new profiles from
-breaking the daily bump, and avoids regex-parsing Nix source.
+The bump tooling tracks weights repos, not profile names: for each tracked repo
+it finds the profile whose `repo` matches that repo. That keeps renames and new
+profiles from breaking the daily bump, and avoids regex-parsing Nix source.
 """
 
 import json

@@ -4,12 +4,12 @@ NixOS deployment module for [peonist-ai/halogen-flash-server](https://github.com
 
 > **Breaking change (model profiles):** `services.halogenFlash.modelsDir` was removed and replaced by the required `services.halogenFlash.modelsBaseDir`. The effective weights path is now `<modelsBaseDir>/<modelProfile>`; existing hosts must move their weights tree under the profile subdirectory. See [Migrating from `modelsDir`](#migrating-from-modelsdir) and [CHANGELOG.md](CHANGELOG.md).
 
-Built-in model profiles live in `nixos/profiles.json` (the daily image/weights bump workflow tracks the profile whose repo matches the qwen3.8 weights repo; `qwen4-35b-a3b-ht4` is manually pinned). Add new profiles or override individual fields through `services.halogenFlash.profiles`:
+Built-in model profiles live in `nixos/profiles.json` (the daily image/weights bump workflow tracks the revision and exclusions of every built-in profile). Add new profiles or override individual fields through `services.halogenFlash.profiles`:
 
 | modelProfile | HuggingFace repo | effective models directory | notes |
 |---|---|---|---|
 | `qwen38-flash-next` (default) | `peonist-ai/halogen-qwen3.8-flash-next` | `<modelsBaseDir>/qwen38-flash-next` | Qwen3.8-Flash-Next; skips unused `w4b`/`ht43` checkpoints |
-| `qwen4-35b-a3b-ht4` | `peonist-ai/halogen-qwen4-35b-a3b-ht4` | `<modelsBaseDir>/qwen4-35b-a3b-ht4` | Qwen4-35B-A3B-HT4 (~41 GiB weights); repo/revision manually pinned |
+| `qwen4-35b-a3b-ht4` | `peonist-ai/halogen-qwen4-35b-a3b-ht4` | `<modelsBaseDir>/qwen4-35b-a3b-ht4` | Qwen4-35B-A3B-HT4 (~41 GiB weights) |
 
 Design goals (deliberately conservative):
 
