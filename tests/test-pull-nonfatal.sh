@@ -145,6 +145,7 @@ printf '%s\n' "$*" >> "$PODMAN_LOG"
 case "${1:-}" in
   pull)
     [ "${PULL_OK:-1}" = 1 ] || exit 1
+    : > "$PULL_SUCCESS_MARKER"
     ;;
   images)
     if [ "${2:-} ${3:-} ${4:-}" != "--digests --format {{.Digest}}" ]; then
@@ -157,7 +158,8 @@ case "${1:-}" in
     ref="${*: -1}"
     case "${2:-}" in
       exists)
-        if   [ "$ref" = "$EXPECTED_IMAGE" ]; then [ "${IMAGE_PRESENT:-1}" = 1 ] || exit 1
+        if   [ "$ref" = "$EXPECTED_IMAGE" ]; then
+          { [ "${IMAGE_PRESENT:-1}" = 1 ] || [ -f "$PULL_SUCCESS_MARKER" ]; } || exit 1
         elif [ "$ref" = "$HALOGEN_LOCAL_IMAGE" ]; then [ "${TAG_PRESENT:-1}" = 1 ] || exit 1
         else exit 1; fi
         ;;
@@ -226,6 +228,8 @@ render_and_stub pull-split "mode = \"split\";"
 render_and_stub pull-ollama "user = \"ollama\";"
 
 reset() {
+  # IMAGE_PRESENT is the exact desired reference's presence before any pull;
+  # a successful stubbed pull makes it present through PULL_SUCCESS_MARKER.
   PULL_OK=1; IMAGE_PRESENT=1; TAG_PRESENT=1; TAG_ID=img-old; PINNED_ID=img-new
   TAG_OK=1; RESTART_OK=1; LOCAL_DIGESTS=""; MARKER=""; PULLED=""
   NO_INTENT=0; EXPECTED_IMAGE="$IMAGE_A"; SERVICE_USER=root
@@ -237,13 +241,14 @@ digest=$DIGEST_A
 run_script() { # [script]
   local script="${1:-$work/pull.sh}"
   : > "$work/logs/podman.log"; : > "$work/logs/systemctl.log"; : > "$work/logs/runuser.log"
-  rm -rf "$work/state" "$work/textfiles"
+  rm -rf "$work/state" "$work/textfiles" "$work/pull-success"
   mkdir -p "$work/state" "$work/textfiles"
   if [ "$NO_INTENT" = 1 ]; then rm -f "$INTENT_FILE"; else printf '%s' "$INTENT" > "$INTENT_FILE"; fi
   if [ -n "$MARKER" ]; then printf '%s\n' "$MARKER" > "$work/state/published-image-id"; fi
   if [ -n "$PULLED" ]; then printf '%s\n' "$PULLED" > "$work/state/pulled-image"; fi
   HOME="$work/home" XDG_RUNTIME_DIR="$work/xdg" \
   PODMAN_LOG="$work/logs/podman.log" STUB_LOG="$work/logs/systemctl.log" RUNUSER_LOG="$work/logs/runuser.log" \
+  PULL_SUCCESS_MARKER="$work/pull-success" \
   HALOGEN_STATE_DIR="$work/state" HALOGEN_IMAGE_FILE="$INTENT_FILE" \
   HALOGEN_LOCAL_IMAGE="$LOCAL_IMAGE" HALOGEN_SERVICE_USER="$SERVICE_USER" \
   PULL_OK="$PULL_OK" IMAGE_PRESENT="$IMAGE_PRESENT" TAG_PRESENT="$TAG_PRESENT" \
@@ -287,7 +292,7 @@ else
 fi
 
 echo "--- registry unreachable, digest not local: exit 0, pull_failed ---"
-reset; PULL_OK=0; LOCAL_DIGESTS=""
+reset; PULL_OK=0; LOCAL_DIGESTS=""; IMAGE_PRESENT=0
 run_script
 if [ "$RC" -eq 0 ] && [ "$(metric_state)" = "pull_failed" ] \
    && [ "$(pull_attempts)" = "3" ] && [ "$(tag_calls)" = "0" ] \
@@ -310,8 +315,19 @@ else
   fail "local digest fallback: rc=$RC metric=$(metric_state) attempts=$(pull_attempts) tags=$(tag_calls) marker=$(marker_content)"
 fi
 
+echo "--- digest listed globally but exact desired image absent: must attempt pull ---"
+reset; PULL_OK=0; LOCAL_DIGESTS="$DIGEST_A"; IMAGE_PRESENT=0
+run_script
+if [ "$RC" -eq 0 ] && [ "$(metric_state)" = "pull_failed" ] \
+   && [ "$(pull_attempts)" = "3" ] && [ "$(tag_calls)" = "0" ] \
+   && [ "$(count_log systemctl)" = "0" ]; then
+  ok "digest elsewhere in storage does not skip pull; exact missing image fails non-fatally"
+else
+  fail "global digest with exact image absent: rc=$RC metric=$(metric_state) attempts=$(pull_attempts) tags=$(tag_calls) restarts=$(count_log systemctl)"
+fi
+
 echo "--- pull succeeds: publish local tag, restart, marker, digest metric ---"
-reset; PULL_OK=1; LOCAL_DIGESTS=""
+reset; PULL_OK=1; LOCAL_DIGESTS=""; IMAGE_PRESENT=0
 run_script
 if [ "$RC" -eq 0 ] && [ "$(metric_state)" = "ok" ] \
    && [ "$(pull_attempts)" = "1" ] && [ "$(tag_calls)" = "1" ] \

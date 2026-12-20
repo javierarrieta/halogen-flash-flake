@@ -703,8 +703,13 @@ let
     }
 
     pulledAlready=0
-    if digest_is_local; then
-      echo "halogen-flash: pinned digest for $image is already in local storage"
+    # Skip the pull only when the exact desired reference resolves locally.
+    # A digest that merely appears elsewhere in local storage (for example
+    # under the local tag or another repository) cannot satisfy the publish
+    # step's `podman image exists "$image"` check, so it must not skip the
+    # pull: doing so would wedge the reconciler on pull_failed forever.
+    if [ -n "$digest" ] && podman image exists "$image"; then
+      echo "halogen-flash: pinned image for $image is already in local storage"
       pulledAlready=1
     elif [ -z "$digest" ] && [ -r "$pulledFile" ] && [ "$(cat "$pulledFile")" = "$image" ] \
          && podman image exists "$image"; then
