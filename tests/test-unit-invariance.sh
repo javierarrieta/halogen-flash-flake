@@ -495,4 +495,29 @@ else
   fail "disabled module failed to evaluate cleanly without modelsBaseDir: $DISABLED $disabled_err"
 fi
 
+# 14. The removed modelsDir option fails evaluation with migration instructions.
+err_tmp="$(mktemp)"
+REMOVED="$(nix-instantiate --eval --raw --expr '
+  let
+    lib = import (toString <nixpkgs> + "/lib");
+    ev = import (toString <nixpkgs> + "/nixos/lib/eval-config.nix") {
+      system = "x86_64-linux";
+      modules = [ ./nixos/module.nix { services.halogenFlash.modelsDir = "/var/lib/halogen/models"; } ];
+    };
+    failed = builtins.filter (a:
+      !a.assertion
+      && builtins.isString a.message
+      && lib.hasInfix "services.halogenFlash.modelsDir" a.message
+    ) ev.config.assertions;
+  in builtins.concatStringsSep "\n" (map (a: a.message) failed)
+' 2>"$err_tmp" || true)"
+removed_err="$(cat "$err_tmp")"
+rm -f "$err_tmp"
+if printf '%s\n' "$REMOVED" | grep -qF 'services.halogenFlash.modelsBaseDir' \
+   && printf '%s\n' "$REMOVED" | grep -qF 'Migrating from modelsDir'; then
+  ok "removed modelsDir option fails with migration instructions"
+else
+  fail "removed modelsDir option did not signal migration: $REMOVED $removed_err"
+fi
+
 exit "$status"

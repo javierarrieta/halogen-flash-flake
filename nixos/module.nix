@@ -724,6 +724,19 @@ let
 
 in
 {
+  imports = [
+    (lib.mkRemovedOptionModule [ "services" "halogenFlash" "modelsDir" ] ''
+      services.halogenFlash.modelsDir was replaced by the required
+      services.halogenFlash.modelsBaseDir.
+
+      The effective weights directory is now <modelsBaseDir>/<modelProfile>.
+      Move the existing weights tree under the profile subdirectory, then set:
+        services.halogenFlash.modelsBaseDir = "<old modelsDir>";
+
+      See README.md "Migrating from modelsDir" for the exact migration commands.
+    '')
+  ];
+
   options.services.halogenFlash = {
     enable = lib.mkEnableOption "halogen-flash-server, the ROCm inference server for Qwen models on AMD Strix Halo";
 
