@@ -25,19 +25,19 @@
 #   current_digest   image digest pinned before the run
 #   new              newest upstream image tag
 #   digest           manifest digest of the new tag ("" if unavailable)
-#   current_weights  weights revision pinned before the run
-#   new_weights      upstream weights HEAD sha ("" if the API was unreachable)
-#   hf_modified      upstream weights lastModified timestamp
+#   current_weights  summary of every tracked profile's pinned revision
+#   new_weights      summary of changed profiles' upstream HEAD shas
+#   weights_details  markdown bullet list describing every tracked profile
 #   image_changed    "true" if the image reference needs patching
-#   weights_changed  "true" if the tracked profile's revision needs patching
+#   weights_changed  "true" if any tracked profile's revision needs patching
 #   weights_content  "same" | "different" | "unknown": did the bytes the engine
 #                        reads actually move between the two revisions
-#   weights_noop     "true" if the revision moved but no downloaded byte did
+#   weights_noop     "true" if a revision moved but no downloaded byte did
 #   changed          "true" if either does (module.nix or profiles.json was patched)
 #   reason           "bump" | "tag-moved" | "none" (image-side only)
-#   exclude_changed  "true" if the tracked profile's exclude list was re-patched
-#   download_gib     projected download (GiB) with the final exclude list
-#   excluded_gib     projected skipped size (GiB)
+#   exclude_changed  "true" if any tracked profile's exclude list was re-patched
+#   download_gib     projected download (GiB), summed across changed profiles
+#   excluded_gib     projected skipped size (GiB), summed across changed profiles
 #   exclude_added    count of brand-new large files auto-excluded
 #   exclude_dropped  count of stale patterns removed
 #   exclude_over_budget "true" if projected download exceeds the budget
@@ -46,7 +46,11 @@
 #   pr_title         commit message / PR title
 #
 # Environment overrides (all optional):
-#   IMAGE, UPSTREAM_REPO, WEIGHTS_REPO, MODULE, PROFILES_FILE, BODY_FILE, TARGET
+#   IMAGE, UPSTREAM_REPO, WEIGHTS_REPO, WEIGHTS_REPOS, MODULE, PROFILES_FILE,
+#   BODY_FILE, TARGET
+#   WEIGHTS_REPOS  whitespace-separated list of HuggingFace repos to track
+#                  (default: every profile repo found in PROFILES_FILE)
+#   WEIGHTS_REPO   single-repo override (kept for manual runs/tests)
 #   TARGET  pin to a specific tag instead of the newest on GHCR (used by
 #           `workflow_dispatch`); must exist in the registry's tag list.
 #   EXCLUDE_MIN_GIB      min size (GiB) for a brand-new file to be auto-excluded
@@ -57,16 +61,15 @@ set -euo pipefail
 
 IMAGE="${IMAGE:-ghcr.io/peonist-ai/halogen-flash-server}"
 UPSTREAM_REPO="${UPSTREAM_REPO:-peonist-ai/halogen-flash-server}"
-WEIGHTS_REPO="${WEIGHTS_REPO:-peonist-ai/halogen-qwen3.8-flash-next}"
 MODULE="${MODULE:-nixos/module.nix}"
 PROFILES_FILE="${PROFILES_FILE:-nixos/profiles.json}"
 BODY_FILE="${BODY_FILE:-${RUNNER_TEMP:-/tmp}/halogen-bump-body.md}"
 TARGET="${TARGET:-}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
-# The bump tracks the profile whose repo matches WEIGHTS_REPO, not a fixed
-# profile name. Profiles for other repos (such as qwen4-35b-a3b-ht4) are
-# manually pinned and intentionally untouched by this automation.
+# The bump tracks profiles by the repo named in profiles.json, never by a
+# fixed profile name. By default both built-in profile repos (qwen3.8 and
+# qwen4) are tracked independently; WEIGHTS_REPOS/WEIGHTS_REPO narrow the set.
 
 # Path within GHCR's API namespace (strip the registry host).
 GHCR_PATH="${IMAGE#ghcr.io/}"
@@ -149,74 +152,146 @@ digest="$(curl -fsSL --retry 3 -o /dev/null -w '%header{docker-content-digest}' 
   "https://ghcr.io/v2/${GHCR_PATH}/manifests/${new}" 2>/dev/null || true)"
 out digest "${digest}"
 
-# --- 4. weights: current pin and upstream HEAD ------------------------------
-# Read and queried BEFORE any up-to-date decision, so a weights-only release
-# is never short-circuited by an unchanged image.
-w_err="$(mktemp)"
-if ! cur_weights="$(python3 - "${PROFILES_FILE}" "${WEIGHTS_REPO}" "${SCRIPT_DIR}" 2>"${w_err}" <<'PY'
+# --- 4. weights: tracked profile pins and upstream HEAD ---------------------
+# Every tracked profile is checked independently, so one profile moving while
+# another stays put opens a PR for the one that moved and leaves the other
+# untouched. WEIGHTS_REPO still pins a single repo (manual runs/tests);
+# WEIGHTS_REPOS overrides the tracked list; by default every profile in
+# profiles.json is tracked (looked up by repo, not by profile name).
+weight_repos=()
+if [ -n "${WEIGHTS_REPOS:-}" ]; then
+  read -r -a weight_repos <<<"${WEIGHTS_REPOS}"
+elif [ -n "${WEIGHTS_REPO:-}" ]; then
+  weight_repos=("${WEIGHTS_REPO}")
+else
+  repos_err="$(mktemp)"
+  if ! repo_list="$(python3 - "${PROFILES_FILE}" "${SCRIPT_DIR}" 2>"${repos_err}" <<'PY'
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[2])
+from bump_profiles import load_profiles
+
+for profile in load_profiles(sys.argv[1]).values():
+    if isinstance(profile, dict) and isinstance(profile.get("repo"), str) and profile["repo"]:
+        print(profile["repo"])
+PY
+)"; then
+    repos_err_msg="$(awk 'NF { last = $0 } END { print last }' "${repos_err}" 2>/dev/null || true)"
+    echo "::error::could not read tracked profile repos from ${PROFILES_FILE}: ${repos_err_msg}" >&2
+    rm -f "${repos_err}"
+    exit 1
+  fi
+  rm -f "${repos_err}"
+  if [ -z "${repo_list}" ]; then
+    echo "::error::no profiles with a repo found in ${PROFILES_FILE}" >&2
+    exit 1
+  fi
+  mapfile -t weight_repos <<<"${repo_list}"
+fi
+
+w_profile=()
+w_repo=()
+w_cur=()
+w_new=()
+w_modified=()
+w_probe=()
+w_content=()
+w_noop=()
+w_changed=()
+w_exclude_changed=()
+w_exclude_report=()
+w_download_gib=()
+w_excluded_gib=()
+w_exclude_added=()
+w_exclude_dropped=()
+w_exclude_over_budget=()
+w_exclude_review=()
+
+for i in "${!weight_repos[@]}"; do
+  repo="${weight_repos[$i]}"
+  w_repo[$i]="${repo}"
+  w_exclude_changed[$i]="false"
+  w_exclude_report[$i]=""
+  w_download_gib[$i]=""
+  w_excluded_gib[$i]=""
+  w_exclude_added[$i]="0"
+  w_exclude_dropped[$i]="0"
+  w_exclude_over_budget[$i]="false"
+  w_exclude_review[$i]="false"
+
+  # Read and validated before any decision, so a missing/duplicate profile for
+  # one repo aborts before the other repo is patched.
+  w_err="$(mktemp)"
+  if ! identity="$(python3 - "${PROFILES_FILE}" "${repo}" "${SCRIPT_DIR}" 2>"${w_err}" <<'PY'
 import sys
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[3])
+from bump_profiles import find_profile_by_repo, load_profiles
 from bump_profiles import read_revision
 
+profiles = load_profiles(sys.argv[1])
+name, _profile = find_profile_by_repo(profiles, sys.argv[2])
+print(name)
 print(read_revision(sys.argv[1], sys.argv[2]))
 PY
 )"; then
-  rev_err="$(awk 'NF { last = $0 } END { print last }' "${w_err}" 2>/dev/null || true)"
-  echo "::error::could not read tracked profile revision for ${WEIGHTS_REPO}: ${rev_err}" >&2
+    rev_err="$(awk 'NF { last = $0 } END { print last }' "${w_err}" 2>/dev/null || true)"
+    echo "::error::could not read tracked profile revision for ${repo}: ${rev_err}" >&2
+    rm -f "${w_err}"
+    exit 1
+  fi
   rm -f "${w_err}"
-  exit 1
-fi
-rm -f "${w_err}"
-out current_weights "${cur_weights}"
+  w_profile[$i]="$(printf '%s\n' "${identity}" | sed -n '1p')"
+  w_cur[$i]="$(printf '%s\n' "${identity}" | sed -n '2p')"
 
-hf_json="$(curl -fsSL --retry 2 \
-  "https://huggingface.co/api/models/${WEIGHTS_REPO}" 2>/dev/null || true)"
-new_weights="$(printf '%s' "${hf_json}" \
-  | jq -r '.sha // empty' 2>/dev/null || true)"
-hf_modified="$(printf '%s' "${hf_json}" \
-  | jq -r '.lastModified // empty' 2>/dev/null || true)"
-out new_weights "${new_weights}"
-out hf_modified "${hf_modified}"
+  hf_json="$(curl -fsSL --retry 2 \
+    "https://huggingface.co/api/models/${repo}" 2>/dev/null || true)"
+  new_weights="$(printf '%s' "${hf_json}" \
+    | jq -r '.sha // empty' 2>/dev/null || true)"
+  hf_modified="$(printf '%s' "${hf_json}" \
+    | jq -r '.lastModified // empty' 2>/dev/null || true)"
+  w_new[$i]="${new_weights}"
+  w_modified[$i]="${hf_modified}"
 
-# An unreachable API must be loud even when nothing else changed: without
-# this, a run that could not check the weights looks identical to a run
-# that checked them and found them current. The PR-body note only exists
-# when a PR is opened, so the annotation is what covers the quiet case.
-weights_probe="ok"
-if [ -z "${new_weights}" ]; then
-  weights_probe="failed"
-  echo "::warning::could not read ${WEIGHTS_REPO} from the HuggingFace API; the weights revision was NOT verified this run." >&2
-fi
-out weights_probe "${weights_probe}"
+  # An unreachable API must be loud even when nothing else changed: without
+  # this, a run that could not check the weights looks identical to a run
+  # that checked them and found them current. The PR-body note only exists
+  # when a PR is opened, so the annotation is what covers the quiet case.
+  weights_probe="ok"
+  if [ -z "${new_weights}" ]; then
+    weights_probe="failed"
+    echo "::warning::could not read ${repo} from the HuggingFace API; the weights revision was NOT verified this run." >&2
+  fi
+  w_probe[$i]="${weights_probe}"
 
-# --- 4b. did the weights commit move any byte the engine reads? -------------
-# A commit id is not a content hash. Upstream commits the weights repo with
-# huggingface_hub on its own schedule and most of those commits re-upload
-# README.md only: every .hgn and every tokenizer file is untouched and carries
-# the same sha256. Judging the pin on the commit id alone therefore opens a bump
-# PR for a change that downloads nothing new -- and taking such a commit is not
-# free. The module keys its version dir and its fetch-completion marker on the
-# commit id rather than the content, so a new id re-fetches the whole 112.1 GiB
-# set into a second tree (peak ~224 GiB on the volume) to end up with bytes the
-# running server already has, then restarts to load them.
-#
-# So the revision counts as moved only when the bytes that would actually be
-# fetched moved. "Fetched" means the files the engine reads -- *.hgn plus
-# tokenizer/ -- minus what the tracked profile's exclude list skips. Repo documentation
-# (README.md, halogen.jpg, .gitattributes) is left out of the fingerprint: the
-# container never reads it and the server never validates it.
-#
-# "unknown" is deliberately NOT treated as unchanged. If either tree cannot be
-# read the run falls back to the old behaviour and opens the PR: a missed real
-# weights bump is far worse than a spurious one.
-weights_content="unknown"
-if [ -n "${new_weights}" ] && [ "${new_weights}" != "${cur_weights}" ]; then
-  wt_old="$(mktemp)"; wt_new="$(mktemp)"; wt_err="$(mktemp)"
-  curl -fsSL --retry 2 "https://huggingface.co/api/models/${WEIGHTS_REPO}/tree/${cur_weights}?recursive=true" -o "${wt_old}" 2>/dev/null || true
-  curl -fsSL --retry 2 "https://huggingface.co/api/models/${WEIGHTS_REPO}/tree/${new_weights}?recursive=true" -o "${wt_new}" 2>/dev/null || true
-  if ! weights_content="$(python3 - "${PROFILES_FILE}" "${WEIGHTS_REPO}" "${wt_old}" "${wt_new}" "${SCRIPT_DIR}" 2>"${wt_err}" <<'PY'
+  # --- 4b. did the weights commit move any byte the engine reads? ----------
+  # A commit id is not a content hash. Upstream commits the weights repo with
+  # huggingface_hub on its own schedule and most of those commits re-upload
+  # README.md only: every .hgn and every tokenizer file is untouched and carries
+  # the same sha256. Judging the pin on the commit id alone therefore opens a bump
+  # PR for a change that downloads nothing new -- and taking such a commit is not
+  # free. The module keys its version dir and its fetch-completion marker on the
+  # commit id rather than the content, so a new id re-fetches the whole profile
+  # set into a second tree to end up with bytes the running server already has,
+  # then restarts to load them.
+  #
+  # So the revision counts as moved only when the bytes that would actually be
+  # fetched moved. "Fetched" means the files the engine reads -- *.hgn plus
+  # tokenizer/ -- minus what that profile's exclude list skips. Repo documentation
+  # (README.md, halogen.jpg, .gitattributes) is left out of the fingerprint: the
+  # container never reads it and the server never validates it.
+  #
+  # "unknown" is deliberately NOT treated as unchanged. If either tree cannot be
+  # read the run falls back to the old behaviour and opens the PR: a missed real
+  # weights bump is far worse than a spurious one.
+  weights_content="unknown"
+  if [ -n "${new_weights}" ] && [ "${new_weights}" != "${w_cur[$i]}" ]; then
+    wt_old="$(mktemp)"; wt_new="$(mktemp)"; wt_err="$(mktemp)"
+    curl -fsSL --retry 2 "https://huggingface.co/api/models/${repo}/tree/${w_cur[$i]}?recursive=true" -o "${wt_old}" 2>/dev/null || true
+    curl -fsSL --retry 2 "https://huggingface.co/api/models/${repo}/tree/${new_weights}?recursive=true" -o "${wt_new}" 2>/dev/null || true
+    if ! weights_content="$(python3 - "${PROFILES_FILE}" "${repo}" "${wt_old}" "${wt_new}" "${SCRIPT_DIR}" 2>"${wt_err}" <<'PY'
 import json, sys, fnmatch, hashlib
 
 profiles_path, weights_repo, old_p, new_p, script_dir = sys.argv[1:6]
@@ -267,14 +342,30 @@ if old is None or new is None or not old or not new:
 print("same" if fingerprint(old)[0] == fingerprint(new)[0] else "different")
 PY
 )"; then
-    fingerprint_err="$(awk 'NF { last = $0 } END { print last }' "${wt_err}" 2>/dev/null || true)"
-    echo "::warning::could not fingerprint weights content: ${fingerprint_err}" >&2
-    weights_content="unknown"
+      fingerprint_err="$(awk 'NF { last = $0 } END { print last }' "${wt_err}" 2>/dev/null || true)"
+      echo "::warning::could not fingerprint weights content for ${repo}: ${fingerprint_err}" >&2
+      weights_content="unknown"
+    fi
+    rm -f "${wt_old}" "${wt_new}" "${wt_err}"
   fi
-  rm -f "${wt_old}" "${wt_new}" "${wt_err}"
-fi
-[ -n "${weights_content}" ] || weights_content="unknown"
-out weights_content "${weights_content}"
+  [ -n "${weights_content}" ] || weights_content="unknown"
+  w_content[$i]="${weights_content}"
+
+  weights_changed="false"
+  weights_noop="false"
+  if [ -n "${new_weights}" ] && [ "${new_weights}" != "${w_cur[$i]}" ]; then
+    if [ "${weights_content}" = "same" ]; then
+      # The commit moved; nothing the engine loads did. Say so loudly in the log,
+      # because the alternative reading of "no PR opened" is "the bot is broken".
+      weights_noop="true"
+      echo "weights ${repo} ${w_cur[$i]} -> ${new_weights} moves no byte the engine reads (docs-only upstream commit); leaving the pin at ${w_cur[$i]}."
+    else
+      weights_changed="true"
+    fi
+  fi
+  w_changed[$i]="${weights_changed}"
+  w_noop[$i]="${weights_noop}"
+done
 
 # --- 5. what actually changed -----------------------------------------------
 # Each artifact is judged on its own, so a weights-only release still opens
@@ -286,25 +377,88 @@ if [ "${cur}" != "${new}" ] || { [ -n "${digest}" ] && [ "${cur_digest}" != "${d
   image_changed="true"
 fi
 
-weights_changed="false"
-weights_noop="false"
-if [ -n "${new_weights}" ] && [ "${new_weights}" != "${cur_weights}" ]; then
-  if [ "${weights_content}" = "same" ]; then
-    # The commit moved; nothing the engine loads did. Say so loudly in the log,
-    # because the alternative reading of "no PR opened" is "the bot is broken".
-    weights_noop="true"
-    echo "weights ${cur_weights} -> ${new_weights} moves no byte the engine reads (docs-only upstream commit); leaving the pin at ${cur_weights}."
-  else
-    weights_changed="true"
+weights_changed_any="false"
+weights_noop_any="false"
+weights_probe_any_failed="false"
+weights_content_any="unknown"
+current_weights_summary=""
+new_weights_summary=""
+for i in "${!weight_repos[@]}"; do
+  if [ "${w_changed[$i]}" = "true" ]; then weights_changed_any="true"; fi
+  if [ "${w_noop[$i]}" = "true" ]; then weights_noop_any="true"; fi
+  if [ "${w_probe[$i]}" = "failed" ]; then weights_probe_any_failed="true"; fi
+  if [ "${w_changed[$i]}" = "true" ]; then
+    weights_content_any="different"
+  elif [ "${w_content[$i]:-unknown}" != "unknown" ] && [ "${weights_content_any}" != "different" ]; then
+    weights_content_any="${w_content[$i]}"
   fi
-fi
+  cur_item="${w_profile[$i]}@${w_cur[$i]}"
+  if [ -z "${current_weights_summary}" ]; then
+    current_weights_summary="${cur_item}"
+  else
+    current_weights_summary="${current_weights_summary}, ${cur_item}"
+  fi
+  if [ "${w_changed[$i]}" = "true" ]; then
+    new_item="${w_profile[$i]}@${w_new[$i]}"
+    if [ -z "${new_weights_summary}" ]; then
+      new_weights_summary="${new_item}"
+    else
+      new_weights_summary="${new_weights_summary}, ${new_item}"
+    fi
+  fi
+done
 
 out image_changed "${image_changed}"
-out weights_changed "${weights_changed}"
-out weights_noop "${weights_noop}"
+out weights_changed "${weights_changed_any}"
+out weights_noop "${weights_noop_any}"
+out weights_content "${weights_content_any}"
+out weights_probe "$([ "${weights_probe_any_failed}" = "true" ] && echo failed || echo ok)"
+out current_weights "${current_weights_summary}"
+out new_weights "${new_weights_summary}"
 
-if [ "${image_changed}" = "false" ] && [ "${weights_changed}" = "false" ]; then
-  echo "already current: image ${cur}, weights ${cur_weights:-unpinned}."
+build_weights_details() {
+  local i repo profile cur new
+  for i in "${!weight_repos[@]}"; do
+    repo="${w_repo[$i]}"
+    profile="${w_profile[$i]}"
+    cur="${w_cur[$i]}"
+    new="${w_new[$i]}"
+    if [ "${w_changed[$i]}" = "true" ]; then
+      echo "- weights \`${profile}\` (\`${repo}\`): \`${cur}\` -> \`${new}\` (${w_modified[$i]:-unknown})"
+      if [ "${w_exclude_changed[$i]}" = "true" ]; then
+        echo "  - download.exclude re-derived for \`${profile}\` (projected download \`${w_download_gib[$i]:-?}\` GiB)"
+        if [ "${w_exclude_review[$i]}" = "true" ]; then
+          echo "  - **exclude changes need review for \`${profile}\`**"
+        fi
+      fi
+    elif [ "${w_noop[$i]}" = "true" ]; then
+      echo "- weights \`${profile}\` (\`${repo}\`): \`${cur}\` -> \`${new}\` skipped (docs-only)"
+    elif [ "${w_probe[$i]}" = "failed" ]; then
+      echo "- weights \`${profile}\` (\`${repo}\`): **not verified** (HuggingFace API unreachable); pinned \`${cur}\`"
+    else
+      echo "- weights \`${profile}\` (\`${repo}\`): \`${cur}\` current"
+    fi
+  done
+}
+
+out_block() {
+  local key="$1" value="$2"
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    local delim="EOF_${key}_$$"
+    {
+      printf '%s<<%s\n' "${key}" "${delim}"
+      printf '%s\n' "${value}"
+      printf '%s\n' "${delim}"
+    } >>"${GITHUB_OUTPUT}"
+  fi
+  printf '%s<<EOF\n' "${key}"
+  printf '%s\n' "${value}"
+  printf '%s\n' "EOF"
+}
+
+if [ "${image_changed}" = "false" ] && [ "${weights_changed_any}" = "false" ]; then
+  echo "already current: image ${cur}, weights ${current_weights_summary:-unpinned}."
+  out_block weights_details "$(build_weights_details)"
   out changed "false"
   exit 0
 fi
@@ -366,7 +520,7 @@ if [ "${image_changed}" = "true" ]; then
     ' | head_n 200 || true)"
 fi
 
-# --- 7. patch the module ----------------------------------------------------
+# --- 7. patch the module and tracked profiles -------------------------------
 # Each artifact is patched only if it moved, so a weights-only PR carries no
 # image change and vice versa.
 
@@ -393,11 +547,28 @@ print(f"patched {count} occurrence(s) -> {replacement}")
 PY
 fi
 
-# Rewrite the tracked profile's revision to the upstream sha we just read.
-# The helper refuses to patch if the repo does not identify exactly one profile.
-if [ "${weights_changed}" = "true" ]; then
-patch_err="$(mktemp)"
-if ! python3 - "${PROFILES_FILE}" "${WEIGHTS_REPO}" "${new_weights}" "${SCRIPT_DIR}" 2>"${patch_err}" <<'PY'
+# Patch each moved profile's revision, then re-derive that profile's download
+# exclusions. Every tracked profile was validated in phase 1, so a failure here
+# is a real write/parse error rather than an unknown repo. The exclude list is a
+# curated denylist of large unused checkpoints; it must be revisited whenever
+# the weights revision moves, or a bump silently pulls the whole repo and
+# overflows the volume. This automates that hop per profile: it projects the
+# download against the new tree, drops patterns that match nothing, and
+# auto-excludes brand-new large files. It never auto-excludes a file already
+# downloaded at the previous revision (v2/ngram are huge but needed) -- only
+# files absent from the old tree, which a human confirms the engine does not
+# need before merging. Runs only when the revision moved: on an image-only bump
+# the tree is unchanged and re-patching would open a no-op PR.
+EXCLUDE_MIN_GIB="${EXCLUDE_MIN_GIB:-2}"
+DOWNLOAD_BUDGET_GIB="${DOWNLOAD_BUDGET_GIB:-200}"
+for i in "${!weight_repos[@]}"; do
+  [ "${w_changed[$i]}" = "true" ] || continue
+  repo="${w_repo[$i]}"
+  cur_weights="${w_cur[$i]}"
+  new_weights="${w_new[$i]}"
+
+  patch_err="$(mktemp)"
+  if ! python3 - "${PROFILES_FILE}" "${repo}" "${new_weights}" "${SCRIPT_DIR}" 2>"${patch_err}" <<'PY'
 import sys
 
 sys.dont_write_bytecode = True
@@ -407,49 +578,19 @@ from bump_profiles import patch_revision
 patch_revision(sys.argv[1], sys.argv[2], sys.argv[3])
 print(f"patched profile for {sys.argv[2]} -> {sys.argv[3]}")
 PY
-then
-  rev_err="$(awk 'NF { last = $0 } END { print last }' "${patch_err}" 2>/dev/null || true)"
-  echo "::error::could not patch tracked profile revision for ${WEIGHTS_REPO}: ${rev_err}" >&2
+  then
+    rev_err="$(awk 'NF { last = $0 } END { print last }' "${patch_err}" 2>/dev/null || true)"
+    echo "::error::could not patch tracked profile revision for ${repo}: ${rev_err}" >&2
+    rm -f "${patch_err}"
+    exit 1
+  fi
   rm -f "${patch_err}"
-  exit 1
-fi
-rm -f "${patch_err}"
-fi
 
-out changed "true"
-
-short_weights="${new_weights:0:7}"
-if [ "${image_changed}" = "true" ] && [ "${weights_changed}" = "true" ]; then
-  out branch "bump/halogen-image-${new}-weights-${short_weights}"
-  out pr_title "bump: halogen-flash-server ${cur} -> ${new}, weights -> ${short_weights}"
-elif [ "${image_changed}" = "true" ]; then
-  out branch "bump/halogen-image-${new}"
-  out pr_title "bump: halogen-flash-server ${cur} -> ${new}"
-else
-  out branch "bump/halogen-weights-${short_weights}"
-  out pr_title "bump: halogen weights -> ${short_weights}"
-fi
-
-# --- 7b. re-derive download exclusions on a weights bump --------------------
-# The exclude list is a curated denylist of large unused checkpoints; it must
-# be revisited whenever the weights revision moves, or a bump silently pulls
-# the whole repo (286 GiB) and overflows the volume. This automates that hop:
-# it projects the download against the new tree, drops patterns that match
-# nothing, and auto-excludes brand-new large files. It never auto-excludes a
-# file already downloaded at the previous revision (v2/ngram are huge but
-# needed) -- only files absent from the old tree, which a human confirms the
-# engine does not need before merging. Runs only when the revision moved: on an
-# image-only bump the tree is unchanged and re-patching would open a no-op PR.
-exclude_changed="false"
-exclude_report=""
-if [ "${weights_changed}" = "true" ] && [ -n "${new_weights}" ]; then
-  EXCLUDE_MIN_GIB="${EXCLUDE_MIN_GIB:-2}"
-  DOWNLOAD_BUDGET_GIB="${DOWNLOAD_BUDGET_GIB:-200}"
   old_tree="$(mktemp)"; new_tree="$(mktemp)"; excl_report="$(mktemp)"; excl_vars="$(mktemp)"
-  curl -fsSL --retry 2 "https://huggingface.co/api/models/${WEIGHTS_REPO}/tree/${cur_weights}?recursive=true" -o "${old_tree}" 2>/dev/null || true
-  curl -fsSL --retry 2 "https://huggingface.co/api/models/${WEIGHTS_REPO}/tree/${new_weights}?recursive=true" -o "${new_tree}" 2>/dev/null || true
+  curl -fsSL --retry 2 "https://huggingface.co/api/models/${repo}/tree/${cur_weights}?recursive=true" -o "${old_tree}" 2>/dev/null || true
+  curl -fsSL --retry 2 "https://huggingface.co/api/models/${repo}/tree/${new_weights}?recursive=true" -o "${new_tree}" 2>/dev/null || true
 
-  if python3 - "${PROFILES_FILE}" "${WEIGHTS_REPO}" "${old_tree}" "${new_tree}" "${EXCLUDE_MIN_GIB}" "${DOWNLOAD_BUDGET_GIB}" "${excl_report}" "${SCRIPT_DIR}" > "${excl_vars}" 2>"${excl_vars}.err" <<'PY'
+  if python3 - "${PROFILES_FILE}" "${repo}" "${old_tree}" "${new_tree}" "${EXCLUDE_MIN_GIB}" "${DOWNLOAD_BUDGET_GIB}" "${excl_report}" "${SCRIPT_DIR}" > "${excl_vars}" 2>"${excl_vars}.err" <<'PY'
 import json, sys, fnmatch
 
 # argv: profiles_path weights_repo old_tree new_tree min_gib budget report_path script_dir
@@ -535,7 +676,7 @@ print(f"exclude_dropped={len(stale)}")
 print(f"exclude_over_budget={'true' if over else 'false'}")
 print(f"exclude_review={review}")
 
-lines = ["### Download exclusions (re-derived for the new tree)", "",
+lines = ["#### Download exclusions (re-derived for the new tree)", "",
          f"Projected download with the final exclude list: **{dl_gib:.1f} GiB** "
          f"(skipped {ex_gib:.1f} GiB). Budget {budget:.0f} GiB."]
 if over:
@@ -561,30 +702,84 @@ PY
   then
     while IFS='=' read -r k v; do
       case "${k}" in
-        exclude_changed) exclude_changed="${v}" ;;
-        download_gib) download_gib="${v}" ;;
-        excluded_gib) excluded_gib="${v}" ;;
-        exclude_added) exclude_added="${v}" ;;
-        exclude_dropped) exclude_dropped="${v}" ;;
-        exclude_over_budget) exclude_over_budget="${v}" ;;
-        exclude_review) exclude_review="${v}" ;;
+        exclude_changed) w_exclude_changed[$i]="${v}" ;;
+        download_gib) w_download_gib[$i]="${v}" ;;
+        excluded_gib) w_excluded_gib[$i]="${v}" ;;
+        exclude_added) w_exclude_added[$i]="${v}" ;;
+        exclude_dropped) w_exclude_dropped[$i]="${v}" ;;
+        exclude_over_budget) w_exclude_over_budget[$i]="${v}" ;;
+        exclude_review) w_exclude_review[$i]="${v}" ;;
       esac
     done < "${excl_vars}"
-    [ -s "${excl_report}" ] && exclude_report="$(cat "${excl_report}")"
+    if [ -s "${excl_report}" ]; then
+      w_exclude_report[$i]="$(cat "${excl_report}")"
+    fi
   else
     exclude_err="$(awk 'NF { last = $0 } END { print last }' "${excl_vars}.err" 2>/dev/null || true)"
-    echo "::warning::could not re-derive download exclusions: ${exclude_err}" >&2
+    echo "::warning::could not re-derive download exclusions for ${repo}: ${exclude_err}" >&2
+    w_exclude_changed[$i]="false"
   fi
   rm -f "${old_tree}" "${new_tree}" "${excl_report}" "${excl_vars}" "${excl_vars}.err"
+done
 
-  out exclude_changed "${exclude_changed}"
-  out download_gib "${download_gib:-}"
-  out excluded_gib "${excluded_gib:-}"
-  out exclude_added "${exclude_added:-0}"
-  out exclude_dropped "${exclude_dropped:-0}"
-  out exclude_over_budget "${exclude_over_budget:-false}"
-  out exclude_review "${exclude_review:-false}"
+exclude_changed_any="false"
+exclude_review_any="false"
+exclude_over_budget_any="false"
+exclude_added_total=0
+exclude_dropped_total=0
+download_values=""
+excluded_values=""
+for i in "${!weight_repos[@]}"; do
+  if [ "${w_exclude_changed[$i]}" = "true" ]; then exclude_changed_any="true"; fi
+  if [ "${w_exclude_review[$i]}" = "true" ]; then exclude_review_any="true"; fi
+  if [ "${w_exclude_over_budget[$i]}" = "true" ]; then exclude_over_budget_any="true"; fi
+  exclude_added_total=$((exclude_added_total + w_exclude_added[$i]))
+  exclude_dropped_total=$((exclude_dropped_total + w_exclude_dropped[$i]))
+  if [ -n "${w_download_gib[$i]:-}" ]; then
+    download_values="${download_values}${w_download_gib[$i]}
+"
+  fi
+  if [ -n "${w_excluded_gib[$i]:-}" ]; then
+    excluded_values="${excluded_values}${w_excluded_gib[$i]}
+"
+  fi
+done
+download_gib="$(printf '%s' "${download_values}" | awk 'NF { s += $1 } END { if (NR) printf "%.1f", s }')"
+excluded_gib="$(printf '%s' "${excluded_values}" | awk 'NF { s += $1 } END { if (NR) printf "%.1f", s }')"
+
+out exclude_changed "${exclude_changed_any}"
+out download_gib "${download_gib}"
+out excluded_gib "${excluded_gib}"
+out exclude_added "${exclude_added_total}"
+out exclude_dropped "${exclude_dropped_total}"
+out exclude_over_budget "${exclude_over_budget_any}"
+out exclude_review "${exclude_review_any}"
+
+out changed "true"
+
+changed_shorts=""
+for i in "${!weight_repos[@]}"; do
+  [ "${w_changed[$i]}" = "true" ] || continue
+  short="${w_new[$i]:0:7}"
+  if [ -z "${changed_shorts}" ]; then
+    changed_shorts="${short}"
+  else
+    changed_shorts="${changed_shorts}-${short}"
+  fi
+done
+
+if [ "${image_changed}" = "true" ] && [ "${weights_changed_any}" = "true" ]; then
+  out branch "bump/halogen-image-${new}-weights-${changed_shorts}"
+  out pr_title "bump: halogen-flash-server ${cur} -> ${new}, weights -> ${changed_shorts}"
+elif [ "${image_changed}" = "true" ]; then
+  out branch "bump/halogen-image-${new}"
+  out pr_title "bump: halogen-flash-server ${cur} -> ${new}"
+else
+  out branch "bump/halogen-weights-${changed_shorts}"
+  out pr_title "bump: halogen weights -> ${changed_shorts}"
 fi
+
+out_block weights_details "$(build_weights_details)"
 
 # --- 8. PR body -------------------------------------------------------------
 {
@@ -597,11 +792,18 @@ fi
   else
     echo "| image | \`${IMAGE}:${cur}${cur_digest:+@${cur_digest}}\` | *unchanged* |"
   fi
-  if [ "${weights_changed}" = "true" ]; then
-    echo "| weights | \`${cur_weights:-unpinned}\` | \`${new_weights}\` (${hf_modified:-unknown}) |"
-  else
-    echo "| weights | \`${cur_weights:-unpinned}\` | *unchanged* |"
-  fi
+  for i in "${!weight_repos[@]}"; do
+    label="${w_profile[$i]}"
+    if [ "${w_changed[$i]}" = "true" ]; then
+      echo "| weights (\`${label}\`) | \`${w_cur[$i]:-unpinned}\` | \`${w_new[$i]}\` (${w_modified[$i]:-unknown}) |"
+    elif [ "${w_noop[$i]}" = "true" ]; then
+      echo "| weights (\`${label}\`) | \`${w_cur[$i]:-unpinned}\` | \`${w_new[$i]}\` (*docs-only, skipped*) |"
+    elif [ "${w_probe[$i]}" = "failed" ]; then
+      echo "| weights (\`${label}\`) | \`${w_cur[$i]:-unpinned}\` | *not verified* |"
+    else
+      echo "| weights (\`${label}\`) | \`${w_cur[$i]:-unpinned}\` | *unchanged* |"
+    fi
+  done
 
   if [ "${reason}" = "tag-moved" ]; then
     echo
@@ -615,44 +817,70 @@ fi
     echo "> That is not safe with \`pull.enable\` -- the module warns about it."
     echo "> Re-run once the registry is reachable to get a pinned reference."
   fi
-  if [ -z "${new_weights}" ]; then
+  if [ "${weights_probe_any_failed}" = "true" ]; then
+    failed_repos=""
+    for i in "${!weight_repos[@]}"; do
+      [ "${w_probe[$i]}" = "failed" ] || continue
+      if [ -z "${failed_repos}" ]; then
+        failed_repos="\`${w_repo[$i]}\`"
+      else
+        failed_repos="${failed_repos}, \`${w_repo[$i]}\`"
+      fi
+    done
     echo
-    echo "> **Weights probe failed**: the HuggingFace API was unreachable, so the"
-    echo "> weights were NOT checked. This PR only covers the image. Re-run to"
-    echo "> verify the weights revision."
+    echo "> **Weights probe failed**: the HuggingFace API was unreachable for"
+    echo "> ${failed_repos}, so those weights were NOT checked. This PR only"
+    echo "> covers what was verified; re-run to verify the failed profile(s)."
   fi
-  if [ "${weights_noop}" = "true" ]; then
+  for i in "${!weight_repos[@]}"; do
+    [ "${w_noop[$i]}" = "true" ] || continue
     echo
-    echo "> **Weights commit seen and deliberately not taken**: \`${WEIGHTS_REPO}\`"
-    echo "> moved to \`${new_weights}\`, but every \`.hgn\` and every tokenizer file"
-    echo "> carries the same sha256 as the pinned \`${cur_weights}\` -- the commit is"
-    echo "> documentation only. Patching the pin would re-fetch the full 112.1 GiB"
-    echo "> into a second version dir to end up with bytes the running server"
-    echo "> already has, so this PR covers the image alone."
-  fi
+    echo "> **Weights commit seen and deliberately not taken**: \`${w_repo[$i]}\`"
+    echo "> moved to \`${w_new[$i]}\`, but every \`.hgn\` and every tokenizer file"
+    echo "> carries the same sha256 as the pinned \`${w_cur[$i]}\` -- the commit is"
+    echo "> documentation only. Patching the pin would re-fetch the full weights"
+    echo "> tree into a second version dir to end up with bytes the running server"
+    echo "> already has, so this PR leaves that pin unchanged."
+  done
 
-  if [ "${weights_changed}" = "true" ]; then
+  weights_heading_printed="false"
+  for i in "${!weight_repos[@]}"; do
+    [ "${w_changed[$i]}" = "true" ] || continue
+    if [ "${weights_heading_printed}" = "false" ]; then
+      echo
+      echo "### Weights"
+      weights_heading_printed="true"
+    fi
     echo
-    echo "### Weights"
+    echo "#### \`${w_profile[$i]}\` — \`${w_repo[$i]}\`"
     echo
-    echo "Upstream \`${WEIGHTS_REPO}\` moved to \`${new_weights}\`"
-    echo "(\`${hf_modified:-unknown}\`); the module pinned \`${cur_weights:-nothing}\`."
+    echo "Upstream \`${w_repo[$i]}\` moved to \`${w_new[$i]}\`"
+    echo "(\`${w_modified[$i]:-unknown}\`); the module pinned \`${w_cur[$i]:-nothing}\`."
     echo
-    echo "Merging this changes the model, not just the server. The next service"
-    echo "start on a host that has not seen this revision fetches **~118 GiB** in"
-    echo "\`ExecStartPre\`, which can run for hours while the unit sits in"
-    echo "\"activating\". The deploy needs a health-gate warmup window that outlasts"
-    echo "it (\`cominGitOps.healthGate.halogenWarmupSec\`; llm01 sets 4h) or the"
-    echo "gate rolls the deploy back mid-download."
+    if [ -n "${w_download_gib[$i]:-}" ]; then
+      echo "Merging this changes the model, not just the server. The next service"
+      echo "start on a host that has not seen this revision fetches **~${w_download_gib[$i]} GiB** in"
+      echo "\`ExecStartPre\`, which can run for hours while the unit sits in"
+      echo "\"activating\". The deploy needs a health-gate warmup window that outlasts"
+      echo "it (\`cominGitOps.healthGate.halogenWarmupSec\`; llm01 sets 4h) or the"
+      echo "gate rolls the deploy back mid-download."
+    else
+      echo "Merging this changes the model, not just the server. The next service"
+      echo "start on a host that has not seen this revision fetches the profile's"
+      echo "full weights tree in \`ExecStartPre\`, which can run for hours while"
+      echo "the unit sits in \"activating\". The deploy needs a health-gate"
+      echo "warmup window that outlasts it (\`cominGitOps.healthGate.halogenWarmupSec\`;"
+      echo "llm01 sets 4h) or the gate rolls the deploy back mid-download."
+    fi
     echo
     echo "- [ ] New checkpoint is compatible with the pinned image"
     echo "      \`${IMAGE}:${new}\`"
     echo "- [ ] Target host's warmup window covers a full fetch"
-    if [ -n "${exclude_report}" ]; then
+    if [ -n "${w_exclude_report[$i]:-}" ]; then
       echo
-      printf '%s\n' "${exclude_report}"
+      printf '%s\n' "${w_exclude_report[$i]}"
     fi
-  fi
+  done
 
   if [ "${image_changed}" = "true" ]; then
     echo

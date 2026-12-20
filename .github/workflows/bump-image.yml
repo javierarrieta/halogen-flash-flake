@@ -12,10 +12,10 @@
 # merges, pulls, or deploys anything: merging stays the human gate, and the
 # image still has to be `podman pull`ed on the host before a deploy uses it.
 #
-# It tracks TWO artifacts independently: the image tag/digest, and the
-# tracked profile's HuggingFace revision in nixos/profiles.json. They move on
-# different schedules, so a weights-only release opens a PR too rather
-# than going unnoticed until the next image bump.
+# It tracks the image tag/digest and every tracked profile's HuggingFace
+# revision in nixos/profiles.json independently. They move on different
+# schedules, so a weights-only release on any tracked profile opens a PR too
+# rather than going unnoticed until the next image bump.
 name: Bump halogen-flash-server image and weights
 
 on:
@@ -67,6 +67,7 @@ jobs:
       current_weights: ${{ steps.bump.outputs.current_weights }}
       new_weights: ${{ steps.bump.outputs.new_weights }}
       weights_probe: ${{ steps.bump.outputs.weights_probe }}
+      weights_details: ${{ steps.bump.outputs.weights_details }}
       exclude_changed: ${{ steps.bump.outputs.exclude_changed }}
       download_gib: ${{ steps.bump.outputs.download_gib }}
       exclude_review: ${{ steps.bump.outputs.exclude_review }}
@@ -116,26 +117,19 @@ jobs:
           OUTCOME: ${{ steps.bump.outcome }}
           CHANGED: ${{ steps.bump.outputs.changed }}
           IMAGE_CHANGED: ${{ steps.bump.outputs.image_changed }}
-          WEIGHTS_CHANGED: ${{ steps.bump.outputs.weights_changed }}
           CURRENT: ${{ steps.bump.outputs.current }}
           NEW: ${{ steps.bump.outputs.new }}
           DIGEST: ${{ steps.bump.outputs.digest }}
-          CURRENT_WEIGHTS: ${{ steps.bump.outputs.current_weights }}
-          NEW_WEIGHTS: ${{ steps.bump.outputs.new_weights }}
-          WEIGHTS_PROBE: ${{ steps.bump.outputs.weights_probe }}
-          EXCLUDE_CHANGED: ${{ steps.bump.outputs.exclude_changed }}
-          DOWNLOAD_GIB: ${{ steps.bump.outputs.download_gib }}
-          EXCLUDE_REVIEW: ${{ steps.bump.outputs.exclude_review }}
+          WEIGHTS_DETAILS: ${{ steps.bump.outputs.weights_details }}
         run: |
           {
             if [ "$OUTCOME" = "failure" ]; then
               echo "Bump failed -- see the log above."
             elif [ "$CHANGED" != "true" ]; then
               echo "Nothing to do: image \`${CURRENT}\` current."
-              if [ "$WEIGHTS_PROBE" = "failed" ]; then
-                echo "Weights **not verified** this run (HuggingFace API unreachable)."
-              else
-                echo "Weights \`${CURRENT_WEIGHTS:-unpinned}\` current."
+              if [ -n "$WEIGHTS_DETAILS" ]; then
+                echo
+                printf '%s\n' "$WEIGHTS_DETAILS"
               fi
             else
               echo "Patched \`nixos/module.nix\` / \`nixos/profiles.json\`; PR opened."
@@ -145,16 +139,8 @@ jobs:
               else
                 echo "- image: unchanged (\`${CURRENT}\`)"
               fi
-              if [ "$WEIGHTS_CHANGED" = "true" ]; then
-                echo "- weights: \`${CURRENT_WEIGHTS:-unpinned}\` -> \`${NEW_WEIGHTS}\`"
-              else
-                echo "- weights: unchanged"
-              fi
-              if [ "$EXCLUDE_CHANGED" = "true" ]; then
-                echo "- download.exclude re-derived (projected download \`${DOWNLOAD_GIB:-?} GiB\`)"
-                if [ "$EXCLUDE_REVIEW" = "true" ]; then
-                  echo "- **exclude changes need review** (auto-added new files, stale patterns, or over budget)"
-                fi
+              if [ -n "$WEIGHTS_DETAILS" ]; then
+                printf '%s\n' "$WEIGHTS_DETAILS"
               fi
             fi
             if [ -n "$DIGEST" ]; then
