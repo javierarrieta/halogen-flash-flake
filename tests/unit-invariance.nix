@@ -28,6 +28,7 @@ let
         services.halogenFlash = {
           enable = true;
           mode = mode;
+          modelsBaseDir = "/var/lib/halogen/models";
           download.enable = true;
           download.revision = rev;
         };
@@ -93,5 +94,9 @@ in
   ${dumpSection "PATH_CFG" pathCfg}
   ${roleDump}
   ### ETC
-  ETC_TARGET=${ev.config.environment.etc."halogen-flash/target-revision".text or "<none>"}
+  ETC_TARGET=${
+    builtins.replaceStrings [ "\n" ] [ "\\n" ] (
+      ev.config.environment.etc."halogen-flash/target-revision".text or "<none>"
+    )
+  }
 ''

@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# Bump the pinned halogen-flash-server image and weights revision in
-# nixos/module.nix.
+# Bump the pinned halogen-flash-server image and tracked weights revision.
 #
-# Neither is a flake input: both are string literals in nixos/module.nix --
-# the `image` option default, and `defaultWeightsRevision` for the ~118 GiB
+# Neither is a flake input: the `image` option default lives in nixos/module.nix
+# and the tracked weights pin lives in nixos/profiles.json for the ~118 GiB
 # HuggingFace checkpoint. So no Nix-aware bot (Dependabot's nix ecosystem
 # included -- it only rewrites flake.lock / input URLs) can see them. This
 # script is the missing hop:
@@ -30,13 +29,13 @@
 #   new_weights      upstream weights HEAD sha ("" if the API was unreachable)
 #   hf_modified      upstream weights lastModified timestamp
 #   image_changed    "true" if the image reference needs patching
-#   weights_changed  "true" if defaultWeightsRevision needs patching
+#   weights_changed  "true" if the tracked profile's revision needs patching
 #   weights_content  "same" | "different" | "unknown": did the bytes the engine
 #                        reads actually move between the two revisions
 #   weights_noop     "true" if the revision moved but no downloaded byte did
-#   changed          "true" if either does (module.nix was patched)
+#   changed          "true" if either does (module.nix or profiles.json was patched)
 #   reason           "bump" | "tag-moved" | "none" (image-side only)
-#   exclude_changed  "true" if the download.exclude default was re-patched
+#   exclude_changed  "true" if the tracked profile's exclude list was re-patched
 #   download_gib     projected download (GiB) with the final exclude list
 #   excluded_gib     projected skipped size (GiB)
 #   exclude_added    count of brand-new large files auto-excluded
@@ -47,7 +46,7 @@
 #   pr_title         commit message / PR title
 #
 # Environment overrides (all optional):
-#   IMAGE, UPSTREAM_REPO, WEIGHTS_REPO, MODULE, BODY_FILE, TARGET
+#   IMAGE, UPSTREAM_REPO, WEIGHTS_REPO, MODULE, PROFILES_FILE, BODY_FILE, TARGET
 #   TARGET  pin to a specific tag instead of the newest on GHCR (used by
 #           `workflow_dispatch`); must exist in the registry's tag list.
 #   EXCLUDE_MIN_GIB      min size (GiB) for a brand-new file to be auto-excluded
@@ -60,8 +59,14 @@ IMAGE="${IMAGE:-ghcr.io/peonist-ai/halogen-flash-server}"
 UPSTREAM_REPO="${UPSTREAM_REPO:-peonist-ai/halogen-flash-server}"
 WEIGHTS_REPO="${WEIGHTS_REPO:-peonist-ai/halogen-qwen3.8-flash-next}"
 MODULE="${MODULE:-nixos/module.nix}"
+PROFILES_FILE="${PROFILES_FILE:-nixos/profiles.json}"
 BODY_FILE="${BODY_FILE:-${RUNNER_TEMP:-/tmp}/halogen-bump-body.md}"
 TARGET="${TARGET:-}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+# The bump tracks the profile whose repo matches WEIGHTS_REPO, not a fixed
+# profile name. Profiles for other repos (such as qwen4-35b-a3b-ht4) are
+# manually pinned and intentionally untouched by this automation.
 
 # Path within GHCR's API namespace (strip the registry host).
 GHCR_PATH="${IMAGE#ghcr.io/}"
@@ -147,15 +152,23 @@ out digest "${digest}"
 # --- 4. weights: current pin and upstream HEAD ------------------------------
 # Read and queried BEFORE any up-to-date decision, so a weights-only release
 # is never short-circuited by an unchanged image.
-cur_weights="$(python3 - "${MODULE}" <<'PY'
-import re, sys
+w_err="$(mktemp)"
+if ! cur_weights="$(python3 - "${PROFILES_FILE}" "${WEIGHTS_REPO}" "${SCRIPT_DIR}" 2>"${w_err}" <<'PY'
+import sys
 
-with open(sys.argv[1], encoding="utf-8") as fh:
-    text = fh.read()
-match = re.search(r'defaultWeightsRevision\s*=\s*"([0-9a-f]{40})"', text)
-print(match.group(1) if match else "")
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[3])
+from bump_profiles import read_revision
+
+print(read_revision(sys.argv[1], sys.argv[2]))
 PY
-)"
+)"; then
+  rev_err="$(awk 'NF { last = $0 } END { print last }' "${w_err}" 2>/dev/null || true)"
+  echo "::error::could not read tracked profile revision for ${WEIGHTS_REPO}: ${rev_err}" >&2
+  rm -f "${w_err}"
+  exit 1
+fi
+rm -f "${w_err}"
 out current_weights "${cur_weights}"
 
 hf_json="$(curl -fsSL --retry 2 \
@@ -191,7 +204,7 @@ out weights_probe "${weights_probe}"
 #
 # So the revision counts as moved only when the bytes that would actually be
 # fetched moved. "Fetched" means the files the engine reads -- *.hgn plus
-# tokenizer/ -- minus what download.exclude skips. Repo documentation
+# tokenizer/ -- minus what the tracked profile's exclude list skips. Repo documentation
 # (README.md, halogen.jpg, .gitattributes) is left out of the fingerprint: the
 # container never reads it and the server never validates it.
 #
@@ -200,13 +213,16 @@ out weights_probe "${weights_probe}"
 # weights bump is far worse than a spurious one.
 weights_content="unknown"
 if [ -n "${new_weights}" ] && [ "${new_weights}" != "${cur_weights}" ]; then
-  wt_old="$(mktemp)"; wt_new="$(mktemp)"
+  wt_old="$(mktemp)"; wt_new="$(mktemp)"; wt_err="$(mktemp)"
   curl -fsSL --retry 2 "https://huggingface.co/api/models/${WEIGHTS_REPO}/tree/${cur_weights}?recursive=true" -o "${wt_old}" 2>/dev/null || true
   curl -fsSL --retry 2 "https://huggingface.co/api/models/${WEIGHTS_REPO}/tree/${new_weights}?recursive=true" -o "${wt_new}" 2>/dev/null || true
-  weights_content="$(python3 - "${MODULE}" "${wt_old}" "${wt_new}" <<'PY' 2>/dev/null || true
-import json, re, sys, fnmatch, hashlib
+  if ! weights_content="$(python3 - "${PROFILES_FILE}" "${WEIGHTS_REPO}" "${wt_old}" "${wt_new}" "${SCRIPT_DIR}" 2>"${wt_err}" <<'PY'
+import json, sys, fnmatch, hashlib
 
-module_path, old_p, new_p = sys.argv[1:4]
+profiles_path, weights_repo, old_p, new_p, script_dir = sys.argv[1:6]
+sys.dont_write_bytecode = True
+sys.path.insert(0, script_dir)
+from bump_profiles import read_exclude
 
 
 def load(p):
@@ -232,10 +248,7 @@ def load(p):
     return out
 
 
-with open(module_path, encoding="utf-8") as fh:
-    text = fh.read()
-m = re.search(r'options\.exclude\s*=\s*lib\.mkOption\s*\{.*?default\s*=\s*\[(.*?)\];', text, re.S)
-pats = re.findall(r'"([^"]*)"', m.group(1)) if m else []
+pats = read_exclude(profiles_path, weights_repo)
 
 
 def fingerprint(files):
@@ -253,8 +266,12 @@ if old is None or new is None or not old or not new:
     sys.exit(0)
 print("same" if fingerprint(old)[0] == fingerprint(new)[0] else "different")
 PY
-)"
-  rm -f "${wt_old}" "${wt_new}"
+)"; then
+    fingerprint_err="$(awk 'NF { last = $0 } END { print last }' "${wt_err}" 2>/dev/null || true)"
+    echo "::warning::could not fingerprint weights content: ${fingerprint_err}" >&2
+    weights_content="unknown"
+  fi
+  rm -f "${wt_old}" "${wt_new}" "${wt_err}"
 fi
 [ -n "${weights_content}" ] || weights_content="unknown"
 out weights_content "${weights_content}"
@@ -376,28 +393,27 @@ print(f"patched {count} occurrence(s) -> {replacement}")
 PY
 fi
 
-# Rewrite defaultWeightsRevision to the upstream sha we just read. Same
-# all-or-nothing discipline: refuse to patch if the pin is not where we
-# expect it, rather than silently writing a partial change.
+# Rewrite the tracked profile's revision to the upstream sha we just read.
+# The helper refuses to patch if the repo does not identify exactly one profile.
 if [ "${weights_changed}" = "true" ]; then
-python3 - "${MODULE}" "${new_weights}" <<'PY'
-import re, sys
+patch_err="$(mktemp)"
+if ! python3 - "${PROFILES_FILE}" "${WEIGHTS_REPO}" "${new_weights}" "${SCRIPT_DIR}" 2>"${patch_err}" <<'PY'
+import sys
 
-path, rev = sys.argv[1], sys.argv[2]
-pattern = r'(defaultWeightsRevision\s*=\s*)"[0-9a-f]{40}"'
-replacement = rf'\1"{rev}"'
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[4])
+from bump_profiles import patch_revision
 
-with open(path, encoding="utf-8") as fh:
-    text = fh.read()
-
-new_text, count = re.subn(pattern, replacement, text)
-if count == 0:
-    sys.exit(f"no defaultWeightsRevision pin found in {path}; refusing to patch")
-
-with open(path, "w", encoding="utf-8") as fh:
-    fh.write(new_text)
-print(f"patched {count} occurrence(s) -> defaultWeightsRevision = {rev}")
+patch_revision(sys.argv[1], sys.argv[2], sys.argv[3])
+print(f"patched profile for {sys.argv[2]} -> {sys.argv[3]}")
 PY
+then
+  rev_err="$(awk 'NF { last = $0 } END { print last }' "${patch_err}" 2>/dev/null || true)"
+  echo "::error::could not patch tracked profile revision for ${WEIGHTS_REPO}: ${rev_err}" >&2
+  rm -f "${patch_err}"
+  exit 1
+fi
+rm -f "${patch_err}"
 fi
 
 out changed "true"
@@ -433,12 +449,15 @@ if [ "${weights_changed}" = "true" ] && [ -n "${new_weights}" ]; then
   curl -fsSL --retry 2 "https://huggingface.co/api/models/${WEIGHTS_REPO}/tree/${cur_weights}?recursive=true" -o "${old_tree}" 2>/dev/null || true
   curl -fsSL --retry 2 "https://huggingface.co/api/models/${WEIGHTS_REPO}/tree/${new_weights}?recursive=true" -o "${new_tree}" 2>/dev/null || true
 
-  if python3 - "${MODULE}" "${old_tree}" "${new_tree}" "${EXCLUDE_MIN_GIB}" "${DOWNLOAD_BUDGET_GIB}" "${excl_report}" > "${excl_vars}" 2>"${excl_vars}.err" <<'PY'
-import json, re, sys, fnmatch
+  if python3 - "${PROFILES_FILE}" "${WEIGHTS_REPO}" "${old_tree}" "${new_tree}" "${EXCLUDE_MIN_GIB}" "${DOWNLOAD_BUDGET_GIB}" "${excl_report}" "${SCRIPT_DIR}" > "${excl_vars}" 2>"${excl_vars}.err" <<'PY'
+import json, sys, fnmatch
 
-# argv: module old_tree new_tree min_gib budget report_path
-module_path, old_tree_p, new_tree_p, min_gib, budget, report_p = sys.argv[1:7]
+# argv: profiles_path weights_repo old_tree new_tree min_gib budget report_path script_dir
+profiles_path, weights_repo, old_tree_p, new_tree_p, min_gib, budget, report_p, script_dir = sys.argv[1:9]
 min_gib = float(min_gib); budget = float(budget)
+sys.dont_write_bytecode = True
+sys.path.insert(0, script_dir)
+from bump_profiles import patch_exclude, read_exclude
 GIB = 1024 ** 3
 
 
@@ -470,10 +489,7 @@ def gib(s):
 new_files = load(new_tree_p)
 old_files = load(old_tree_p)
 
-with open(module_path, encoding="utf-8") as fh:
-    text = fh.read()
-m = re.search(r'options\.exclude\s*=\s*lib\.mkOption\s*\{.*?default\s*=\s*\[(.*?)\];', text, re.S)
-cur_patterns = re.findall(r'"([^"]*)"', m.group(1)) if m else []
+cur_patterns = read_exclude(profiles_path, weights_repo)
 
 if new_files is None:
     print("exclude_changed=false")
@@ -506,22 +522,10 @@ over = dl_gib > budget
 review = "true" if (added or over or stale) else "false"
 
 if exclude_changed == "true":
-    # Reuse the anchored regex (NOT a bare find("default")): the option's
-    # comment mentions "defaultRepo"/"set [ ]", which a naive find matches and
-    # then corrupts. This matches the real `default = [ ... ];` only.
-    m2 = re.search(r'(options\.exclude\s*=\s*lib\.mkOption\s*\{.*?default\s*=\s*)(\[.*?\];)', text, re.S)
-    if not m2:
-        sys.exit("could not locate options.exclude default to patch")
-    g1 = m2.group(1)
-    dpos = g1.rfind("default")
-    indent = g1[g1.rfind("\n", 0, dpos) + 1:dpos]
-    if final:
-        inner = "[\n" + "".join(f'{indent}  "{p}"\n' for p in final) + f"{indent}];"
-    else:
-        inner = "[ ];"
-    text = text[:m2.start(2)] + inner + text[m2.end(2):]
-    with open(module_path, "w", encoding="utf-8") as fh:
-        fh.write(text)
+    try:
+        patch_exclude(profiles_path, weights_repo, final)
+    except ValueError as exc:
+        sys.exit(str(exc))
 
 print(f"exclude_changed={exclude_changed}")
 print(f"download_gib={dl_gib:.1f}")
@@ -568,7 +572,8 @@ PY
     done < "${excl_vars}"
     [ -s "${excl_report}" ] && exclude_report="$(cat "${excl_report}")"
   else
-    echo "::warning::could not re-derive download exclusions: $(cat "${excl_vars}.err")" >&2
+    exclude_err="$(awk 'NF { last = $0 } END { print last }' "${excl_vars}.err" 2>/dev/null || true)"
+    echo "::warning::could not re-derive download exclusions: ${exclude_err}" >&2
   fi
   rm -f "${old_tree}" "${new_tree}" "${excl_report}" "${excl_vars}" "${excl_vars}.err"
 

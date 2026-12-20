@@ -186,4 +186,313 @@ for mode in all split; do
   done
 done
 
+# 10. Model profiles: selecting a profile carries its weights identity, env
+#     defaults, and profile-specific models directory; explicit host settings
+#     win; custom profiles and per-field overrides merge through the option.
+render_profile() {
+  local out rc=0 err
+  err="$(mktemp)"
+  out="$(nix-instantiate --eval --raw \
+    --expr 'import ./tests/profile-render.nix' "$@" 2>"$err")" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    cat "$err" >&2
+    rm -f "$err"
+    return "$rc"
+  fi
+  rm -f "$err"
+  printf '%s' "$out"
+}
+profile_value() {
+  printf '%s\n' "$2" | sed -n "s/^$1=//p" | head -n1
+}
+expect_profile_key() {
+  local label="$1" out="$2" key="$3"
+  if printf '%s\n' "$out" | grep -q "^${key}="; then
+    ok "$label: $key is present"
+  else
+    fail "$label: missing $key"
+  fi
+}
+expect_profile_value() {
+  local label="$1" out="$2" key="$3" want="$4"
+  local got
+  got="$(profile_value "$key" "$out")"
+  if [ "$got" = "$want" ]; then
+    ok "$label: $key=$got"
+  else
+    fail "$label: $key expected '$want', got '$got'"
+  fi
+}
+expect_profile_contains() {
+  local label="$1" out="$2" needle="$3"
+  if printf '%s\n' "$out" | grep -qF -- "$needle"; then
+    ok "$label: contains $needle"
+  else
+    fail "$label: missing '$needle'"
+  fi
+}
+expect_profile_absent() {
+  local label="$1" out="$2" needle="$3"
+  if printf '%s\n' "$out" | grep -qF -- "$needle"; then
+    fail "$label: unexpectedly contains $needle"
+  else
+    ok "$label: does not contain $needle"
+  fi
+}
+
+P3="$(render_profile --argstr modelProfile "qwen38-flash-next")"
+P4="$(render_profile --argstr modelProfile "qwen4-35b-a3b-ht4")"
+POV="$(render_profile --argstr modelProfile "qwen38-flash-next" --argstr modelsBaseDir /srv/custom/models \
+  --arg download "{ repo = \"fixture/repo\"; revision = \"$REV_B\"; exclude = [ \"fixture-drop-*\" ]; }" \
+  --arg environment '{ HALOGEN_KV_POOL_POSITIONS = "123456"; HALOGEN_CACHE_BRANCHES = "9"; }')"
+P4R="$(render_profile --argstr modelProfile "qwen4-35b-a3b-ht4" --argstr modelsBaseDir /srv/alt/models/ --argstr user halogen)"
+PEMPTY="$(render_profile --argstr modelProfile "qwen38-flash-next" --arg download '{ revision = ""; }')"
+PCUSTOM="$(render_profile --argstr modelProfile "fixture-model" \
+  --arg profiles '{ "fixture-model" = { label = "Fixture"; repo = "fixture/repo"; revision = "cccccccccccccccccccccccccccccccccccccccc"; exclude = [ "fixture-drop-*" ]; environment = { HALOGEN_KV_POOL_POSITIONS = "111"; HALOGEN_CACHE_BRANCHES = "2"; }; }; }')"
+POVER="$(render_profile --argstr modelProfile "qwen4-35b-a3b-ht4" \
+  --arg profiles '{ "qwen4-35b-a3b-ht4" = { revision = "dddddddddddddddddddddddddddddddddddddddd"; }; }')"
+PDEFAULT="$(render_profile --argstr modelsBaseDir /var/lib/halogen/models)"
+PUNVERSIONED="$(render_profile --argstr modelProfile "qwen38-flash-next" --arg download '{ toVersionedDir = false; }')"
+PENV="$(render_profile --argstr modelProfile "fixture-model" \
+  --arg profiles '{ "fixture-model" = { label = "Fixture"; repo = "fixture/repo"; revision = "cccccccccccccccccccccccccccccccccccccccc"; environment = { HALOGEN_KV_POOL_POSITIONS = "111"; HALOGEN_CACHE_BRANCHES = "2"; }; }; }' \
+  --arg environment '{ HALOGEN_KV_POOL_POSITIONS = "999"; }')"
+PSHARED="$(render_profile --argstr modelProfile "fixture-other" \
+  --arg profiles '{ "fixture-other" = { label = "Other"; repo = "fixture/repo"; revision = "cccccccccccccccccccccccccccccccccccccccc"; }; }')"
+PDOUBLE="$(render_profile --argstr modelProfile "qwen4-35b-a3b-ht4" --argstr modelsBaseDir /srv/alt/models//)"
+PBADBASE="$(render_profile --argstr modelsBaseDir "")"
+PRELATIVE="$(render_profile --argstr modelsBaseDir relative/models)"
+PUNSAFE="$(render_profile --argstr modelProfile "unsafe name" \
+  --arg profiles '{ "unsafe name" = { label = "Unsafe"; repo = "fixture/repo"; revision = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"; }; }')"
+if [ -z "$P3" ] || [ -z "$P4" ] || [ -z "$POV" ] || [ -z "$P4R" ] || [ -z "$PEMPTY" ] || [ -z "$PCUSTOM" ] || [ -z "$POVER" ] || [ -z "$PDEFAULT" ] || [ -z "$PUNVERSIONED" ] || [ -z "$PENV" ] || [ -z "$PSHARED" ] || [ -z "$PDOUBLE" ] || [ -z "$PBADBASE" ] || [ -z "$PRELATIVE" ] || [ -z "$PUNSAFE" ]; then
+  fail "profile render failed"
+else
+  p3rev="$(profile_value REVISION "$P3")"
+  p4rev="$(profile_value REVISION "$P4")"
+  p3builtin_exclude="$(profile_value BUILTIN_EXCLUDE "$P3")"
+  p3builtin_exclude_count="$(profile_value BUILTIN_EXCLUDE_COUNT "$P3")"
+
+  expect_profile_value qwen3 "$P3" MODELS_DIR /var/lib/halogen/models/qwen38-flash-next
+  expect_profile_value qwen3 "$P3" REPO peonist-ai/halogen-qwen3.8-flash-next
+  expect_profile_value qwen3 "$P3" TARGET_PROFILE qwen38-flash-next
+  expect_profile_value qwen3 "$P3" ASSERTIONS_OK true
+  expect_profile_value qwen3 "$P3" BUILTIN_REPO peonist-ai/halogen-qwen3.8-flash-next
+  expect_profile_value qwen3 "$P3" BUILTIN_REVISION "$p3rev"
+  expect_profile_key qwen3 "$P3" BUILTIN_EXCLUDE
+  expect_profile_value qwen3 "$P3" EXCLUDE "$p3builtin_exclude"
+  expect_profile_value qwen3 "$P3" MOUNTS_CURRENT true
+  expect_profile_value qwen3 "$P3" PRECHECK_CURRENT true
+  expect_profile_value qwen3 "$P3" MOUNTS_TOKENIZER true
+  expect_profile_value qwen3 "$P3" WEIGHTS_SYNC_DIR true
+  expect_profile_value qwen3 "$P3" VERSIONS_DIR true
+  expect_profile_value qwen3 "$P3" CURRENT_LINK true
+  expect_profile_value qwen3 "$P3" WEIGHTS_ENV true
+  expect_profile_value qwen3 "$P3" RUNTIME_DIR false
+  expect_profile_value qwen3 "$P3" HAS_KV_POOL false
+  expect_profile_value qwen3 "$P3" HAS_CACHE_BRANCHES false
+  expect_profile_value qwen3 "$P3" VISION true
+  if [ -n "$p3rev" ]; then
+    ok "qwen3: profile revision is set"
+  else
+    fail "qwen3: profile revision is empty"
+  fi
+  expect_profile_value qwen3 "$P3" TARGET_REVISION "$p3rev"
+  expect_profile_value qwen3 "$P3" EXCLUDE_COUNT "$p3builtin_exclude_count"
+
+  expect_profile_value qwen4 "$P4" MODELS_DIR /var/lib/halogen/models/qwen4-35b-a3b-ht4
+  expect_profile_value qwen4 "$P4" REPO peonist-ai/halogen-qwen4-35b-a3b-ht4
+  expect_profile_value qwen4 "$P4" TARGET_PROFILE qwen4-35b-a3b-ht4
+  expect_profile_value qwen4 "$P4" ASSERTIONS_OK true
+  expect_profile_value qwen4 "$P4" BUILTIN_REPO peonist-ai/halogen-qwen4-35b-a3b-ht4
+  expect_profile_value qwen4 "$P4" BUILTIN_REVISION "$p4rev"
+  expect_profile_value qwen4 "$P4" BUILTIN_EXCLUDE ""
+  expect_profile_value qwen4 "$P4" EXCLUDE_COUNT 0
+  expect_profile_value qwen4 "$P4" MOUNTS_CURRENT true
+  expect_profile_value qwen4 "$P4" PRECHECK_CURRENT true
+  expect_profile_value qwen4 "$P4" MOUNTS_TOKENIZER true
+  expect_profile_value qwen4 "$P4" WEIGHTS_SYNC_DIR true
+  expect_profile_value qwen4 "$P4" VERSIONS_DIR true
+  expect_profile_value qwen4 "$P4" CURRENT_LINK true
+  expect_profile_value qwen4 "$P4" WEIGHTS_ENV true
+  expect_profile_value qwen4 "$P4" RUNTIME_DIR false
+  expect_profile_value qwen4 "$P4" HAS_KV_POOL false
+  expect_profile_value qwen4 "$P4" HAS_CACHE_BRANCHES false
+  expect_profile_value qwen4 "$P4" VISION true
+  if [ -n "$p4rev" ]; then
+    ok "qwen4: profile revision is set"
+  else
+    fail "qwen4: profile revision is empty"
+  fi
+  expect_profile_value qwen4 "$P4" TARGET_REVISION "$p4rev"
+  if [ -n "$p3rev" ] && [ -n "$p4rev" ] && [ "$p3rev" != "$p4rev" ]; then
+    ok "qwen3 and qwen4 pin distinct revisions"
+  else
+    fail "qwen3 and qwen4 revisions are not distinct"
+  fi
+
+  expect_profile_value override "$POV" MODELS_DIR /srv/custom/models/qwen38-flash-next
+  expect_profile_value override "$POV" REPO fixture/repo
+  expect_profile_value override "$POV" TARGET_PROFILE qwen38-flash-next
+  expect_profile_value override "$POV" ASSERTIONS_OK true
+  expect_profile_value override "$POV" REVISION "$REV_B"
+  expect_profile_value override "$POV" TARGET_REVISION "$REV_B"
+  expect_profile_value override "$POV" EXCLUDE "fixture-drop-*"
+  expect_profile_value override "$POV" EXCLUDE_COUNT 1
+  expect_profile_value override "$POV" MOUNTS_CURRENT true
+  expect_profile_value override "$POV" PRECHECK_CURRENT true
+  expect_profile_value override "$POV" MOUNTS_TOKENIZER true
+  expect_profile_value override "$POV" WEIGHTS_SYNC_DIR true
+  expect_profile_value override "$POV" VERSIONS_DIR true
+  expect_profile_value override "$POV" CURRENT_LINK true
+  expect_profile_value override "$POV" WEIGHTS_ENV true
+  expect_profile_value override "$POV" HAS_KV_POOL true
+  expect_profile_value override "$POV" HAS_CACHE_BRANCHES true
+  expect_profile_contains override "$POV" "HALOGEN_KV_POOL_POSITIONS=123456"
+  expect_profile_contains override "$POV" "HALOGEN_CACHE_BRANCHES=9"
+
+  expect_profile_value qwen4-rootless "$P4R" MODELS_DIR /srv/alt/models/qwen4-35b-a3b-ht4
+expect_profile_value qwen4-rootless "$P4R" MODELS_BASE_DIR /srv/alt/models
+  expect_profile_value qwen4-rootless "$P4R" REPO peonist-ai/halogen-qwen4-35b-a3b-ht4
+  expect_profile_value qwen4-rootless "$P4R" TARGET_PROFILE qwen4-35b-a3b-ht4
+  expect_profile_value qwen4-rootless "$P4R" ASSERTIONS_OK true
+  expect_profile_value qwen4-rootless "$P4R" REVISION "$p4rev"
+  expect_profile_value qwen4-rootless "$P4R" MOUNTS_CURRENT true
+  expect_profile_value qwen4-rootless "$P4R" PRECHECK_CURRENT true
+  expect_profile_value qwen4-rootless "$P4R" MOUNTS_TOKENIZER true
+  expect_profile_value qwen4-rootless "$P4R" WEIGHTS_SYNC_DIR true
+  expect_profile_value qwen4-rootless "$P4R" VERSIONS_DIR true
+  expect_profile_value qwen4-rootless "$P4R" CURRENT_LINK true
+  expect_profile_value qwen4-rootless "$P4R" WEIGHTS_ENV true
+  expect_profile_value qwen4-rootless "$P4R" TMPFILES_DIR true
+  expect_profile_value qwen4-rootless "$P4R" RUNTIME_DIR true
+  expect_profile_value qwen4-rootless "$P4R" HAS_KV_POOL false
+  expect_profile_value qwen4-rootless "$P4R" HAS_CACHE_BRANCHES false
+  expect_profile_value qwen4-rootless "$P4R" VISION true
+
+  expect_profile_key revision-empty "$PEMPTY" REVISION
+  expect_profile_value revision-empty "$PEMPTY" REVISION ""
+  expect_profile_value revision-empty "$PEMPTY" TARGET_PROFILE qwen38-flash-next
+  expect_profile_value revision-empty "$PEMPTY" TARGET_REVISION "$p3rev"
+  expect_profile_value revision-empty "$PEMPTY" ASSERTIONS_OK true
+
+  expect_profile_value custom "$PCUSTOM" MODELS_DIR /var/lib/halogen/models/fixture-model
+  expect_profile_value custom "$PCUSTOM" REPO fixture/repo
+  expect_profile_value custom "$PCUSTOM" TARGET_PROFILE fixture-model
+  expect_profile_value custom "$PCUSTOM" ASSERTIONS_OK true
+  expect_profile_value custom "$PCUSTOM" BUILTIN_REPO ""
+  expect_profile_value custom "$PCUSTOM" BUILTIN_REVISION ""
+  expect_profile_value custom "$PCUSTOM" BUILTIN_EXCLUDE ""
+  expect_profile_value custom "$PCUSTOM" REVISION cccccccccccccccccccccccccccccccccccccccc
+  expect_profile_value custom "$PCUSTOM" TARGET_REVISION cccccccccccccccccccccccccccccccccccccccc
+  expect_profile_value custom "$PCUSTOM" EXCLUDE "fixture-drop-*"
+  expect_profile_value custom "$PCUSTOM" EXCLUDE_COUNT 1
+  expect_profile_value custom "$PCUSTOM" MOUNTS_CURRENT true
+  expect_profile_value custom "$PCUSTOM" PRECHECK_CURRENT true
+  expect_profile_value custom "$PCUSTOM" WEIGHTS_SYNC_DIR true
+  expect_profile_value custom "$PCUSTOM" HAS_KV_POOL true
+  expect_profile_value custom "$PCUSTOM" HAS_CACHE_BRANCHES true
+  expect_profile_contains custom "$PCUSTOM" "HALOGEN_KV_POOL_POSITIONS=111"
+  expect_profile_contains custom "$PCUSTOM" "HALOGEN_CACHE_BRANCHES=2"
+  expect_profile_value custom "$PCUSTOM" VISION true
+
+  expect_profile_value override-profile "$POVER" MODELS_DIR /var/lib/halogen/models/qwen4-35b-a3b-ht4
+  expect_profile_value override-profile "$POVER" REPO peonist-ai/halogen-qwen4-35b-a3b-ht4
+  expect_profile_value override-profile "$POVER" REVISION dddddddddddddddddddddddddddddddddddddddd
+  expect_profile_value override-profile "$POVER" TARGET_REVISION dddddddddddddddddddddddddddddddddddddddd
+  expect_profile_value override-profile "$POVER" TARGET_PROFILE qwen4-35b-a3b-ht4
+  expect_profile_value override-profile "$POVER" ASSERTIONS_OK true
+  expect_profile_value override-profile "$POVER" MOUNTS_CURRENT true
+
+  expect_profile_value default-profile "$PDEFAULT" MODELS_DIR /var/lib/halogen/models/qwen38-flash-next
+  expect_profile_value default-profile "$PDEFAULT" REPO peonist-ai/halogen-qwen3.8-flash-next
+  expect_profile_value default-profile "$PDEFAULT" TARGET_PROFILE qwen38-flash-next
+  expect_profile_value default-profile "$PDEFAULT" ASSERTIONS_OK true
+
+  expect_profile_value unversioned "$PUNVERSIONED" MODELS_DIR /var/lib/halogen/models/qwen38-flash-next
+  expect_profile_value unversioned "$PUNVERSIONED" PRECHECK_CURRENT false
+  if [ "$p3builtin_exclude_count" = "0" ]; then
+    expect_profile_absent unversioned "$PUNVERSIONED" "--exclude"
+  else
+    IFS=',' read -r -a p3patterns <<< "$p3builtin_exclude"
+    for pat in "${p3patterns[@]}"; do
+      expect_profile_contains unversioned "$PUNVERSIONED" "--exclude '$pat'"
+    done
+  fi
+  expect_profile_value unversioned "$PUNVERSIONED" ASSERTIONS_OK true
+
+  expect_profile_contains env-override "$PENV" "HALOGEN_KV_POOL_POSITIONS=999"
+  expect_profile_absent env-override "$PENV" "HALOGEN_KV_POOL_POSITIONS=111"
+  expect_profile_contains env-override "$PENV" "HALOGEN_CACHE_BRANCHES=2"
+  expect_profile_value env-override "$PENV" ASSERTIONS_OK true
+
+  expect_profile_value shared-revision-a "$PCUSTOM" TARGET_REVISION cccccccccccccccccccccccccccccccccccccccc
+  expect_profile_value shared-revision-b "$PSHARED" TARGET_REVISION cccccccccccccccccccccccccccccccccccccccc
+  if [ "$(profile_value TARGET_PROFILE "$PCUSTOM")" != "$(profile_value TARGET_PROFILE "$PSHARED")" ]; then
+    ok "same-revision profile switch changes the intent profile"
+  else
+    fail "same-revision profile switch did not change the intent profile"
+  fi
+  expect_profile_value shared-profile "$PSHARED" TARGET_PROFILE fixture-other
+  expect_profile_value shared-profile "$PSHARED" ASSERTIONS_OK true
+
+  expect_profile_value double-slash "$PDOUBLE" MODELS_BASE_DIR /srv/alt/models
+  expect_profile_value double-slash "$PDOUBLE" MODELS_DIR /srv/alt/models/qwen4-35b-a3b-ht4
+  expect_profile_value double-slash "$PDOUBLE" ASSERTIONS_OK true
+
+  expect_profile_value empty-base "$PBADBASE" ASSERTIONS_OK false
+  expect_profile_value relative-base "$PRELATIVE" ASSERTIONS_OK false
+  expect_profile_value unsafe-profile "$PUNSAFE" ASSERTIONS_OK false
+fi
+
+# 11. Unknown profile fails with the friendly message, not a raw missing attr.
+UNKNOWN="$(render_profile --argstr modelProfile "bogus-profile" 2>&1 || true)"
+if printf '%s\n' "$UNKNOWN" | grep -qF 'unknown profile `bogus-profile`' \
+   && ! printf '%s\n' "$UNKNOWN" | grep -q "attribute 'bogus-profile' missing"; then
+  ok "unknown profile fails with the friendly message"
+else
+  fail "unknown profile did not fail with the friendly message: $UNKNOWN"
+fi
+
+# 12. modelsBaseDir is required for an enabled service: omitting it must be
+#     rejected by the module's own assertion.
+err_tmp="$(mktemp)"
+MISSING="$(nix-instantiate --eval --raw --expr 'import ./tests/profile-render.nix { modelProfile = "qwen38-flash-next"; modelsBaseDir = null; }' 2>"$err_tmp" || true)"
+missing_err="$(cat "$err_tmp")"
+rm -f "$err_tmp"
+if printf '%s\n' "$MISSING" | grep -qx 'ASSERTIONS_OK=false'; then
+  ok "modelsBaseDir is required when enabled"
+else
+  fail "modelsBaseDir should be required when omitted: $MISSING $missing_err"
+fi
+
+# 13. A disabled module must evaluate without modelsBaseDir and without a false
+#     halogenFlash assertion: assertions are needed only when the service is
+#     enabled.
+err_tmp="$(mktemp)"
+DISABLED="$(nix-instantiate --eval --raw --expr '
+  let
+    lib = import (toString <nixpkgs> + "/lib");
+    ev = import (toString <nixpkgs> + "/nixos/lib/eval-config.nix") {
+      system = "x86_64-linux";
+      modules = [ ./nixos/module.nix { services.halogenFlash.enable = false; } ];
+    };
+    failedModuleAssertions = builtins.filter (a:
+      !a.assertion
+      && builtins.isString a.message
+      && lib.hasPrefix "services.halogenFlash" a.message
+    ) ev.config.assertions;
+  in builtins.deepSeq (map (a: a.assertion) ev.config.assertions) (
+    if ev.config.services.halogenFlash.enable then "unexpectedly-enabled"
+    else if failedModuleAssertions != [] then
+      "failed-assertions: " + builtins.concatStringsSep "; " (map (a: a.message) failedModuleAssertions)
+    else "evaluated"
+  )
+' 2>"$err_tmp" || true)"
+disabled_err="$(cat "$err_tmp")"
+rm -f "$err_tmp"
+if printf '%s\n' "$DISABLED" | grep -qx 'evaluated'; then
+  ok "disabled module evaluates without modelsBaseDir"
+else
+  fail "disabled module failed to evaluate cleanly without modelsBaseDir: $DISABLED $disabled_err"
+fi
+
 exit "$status"

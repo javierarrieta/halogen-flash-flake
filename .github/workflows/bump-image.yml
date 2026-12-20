@@ -12,8 +12,8 @@
 # merges, pulls, or deploys anything: merging stays the human gate, and the
 # image still has to be `podman pull`ed on the host before a deploy uses it.
 #
-# It tracks TWO artifacts independently: the image tag/digest, and
-# `defaultWeightsRevision` (the HuggingFace checkpoint). They move on
+# It tracks TWO artifacts independently: the image tag/digest, and the
+# tracked profile's HuggingFace revision in nixos/profiles.json. They move on
 # different schedules, so a weights-only release opens a PR too rather
 # than going unnoticed until the next image bump.
 name: Bump halogen-flash-server image and weights
@@ -102,7 +102,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$BRANCH"
-          git add nixos/module.nix
+          git add nixos/module.nix nixos/profiles.json
           git commit -m "$PR_TITLE"
           git push -u origin "$BRANCH"
 
@@ -138,7 +138,7 @@ jobs:
                 echo "Weights \`${CURRENT_WEIGHTS:-unpinned}\` current."
               fi
             else
-              echo "Patched \`nixos/module.nix\`; PR opened."
+              echo "Patched \`nixos/module.nix\` / \`nixos/profiles.json\`; PR opened."
               echo
               if [ "$IMAGE_CHANGED" = "true" ]; then
                 echo "- image: \`${CURRENT}\` -> \`${NEW}\`"
@@ -190,6 +190,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: ./tests/test-no-mentions.sh
 
+      - name: Bump profile data regression
+        # The bump script reads and patches nixos/profiles.json by matching the
+        # tracked repo, not profile-name regexes in module.nix. Pure bash/python
+        # like the no-mention gate above, so it runs before the nix installer.
+        run: ./tests/test-bump-profiles.sh
+
       - uses: DeterminateSystems/nix-installer-action@v14
 
       - name: Evaluate the module against its pinned nixpkgs
@@ -207,7 +213,8 @@ jobs:
                   # below -- it does not exist in the default config, which
                   # is exactly how a broken unit escaped this job before.
                   { services.halogenFlash.enable = true;
-                    services.halogenFlash.pull.enable = true; }
+                    services.halogenFlash.pull.enable = true;
+                    services.halogenFlash.modelsBaseDir = "/var/lib/halogen/models"; }
                 ];
               };
             in eval.config.services.halogenFlash.image
@@ -238,6 +245,7 @@ jobs:
                     ./nixos/module.nix
                     { services.halogenFlash.enable = true;
                       services.halogenFlash.pull.enable = true;
+                      services.halogenFlash.modelsBaseDir = \"/var/lib/halogen/models\";
                       services.halogenFlash.mode = \"$1\"; }
                   ];
                 };
@@ -292,6 +300,12 @@ jobs:
         # step it only ever ran by hand, and a weights bump that leaked
         # ${targetRevision} into a unit would restart the engine in prod.
         run: ./tests/test-unit-invariance.sh
+
+      - name: Weights sync migration guard
+        # Renders the generated weights-sync script and runs it against temp
+        # trees with stubbed hf/systemctl, proving the migration guard refuses
+        # instead of duplicating or deleting legacy weights.
+        run: ./tests/test-weights-guard.sh
 
       - name: Flake check
         run: nix flake check --no-build
