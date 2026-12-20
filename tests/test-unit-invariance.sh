@@ -268,7 +268,8 @@ if [ -z "$P3" ] || [ -z "$P4" ] || [ -z "$POV" ] || [ -z "$P4R" ] || [ -z "$PEMP
 else
   p3rev="$(profile_value REVISION "$P3")"
   p4rev="$(profile_value REVISION "$P4")"
-  p3count="$(profile_value EXCLUDE_COUNT "$P3")"
+  p3builtin_exclude="$(profile_value BUILTIN_EXCLUDE "$P3")"
+  p3builtin_exclude_count="$(profile_value BUILTIN_EXCLUDE_COUNT "$P3")"
 
   expect_profile_value qwen3 "$P3" MODELS_DIR /var/lib/halogen/models/qwen38-flash-next
   expect_profile_value qwen3 "$P3" REPO peonist-ai/halogen-qwen3.8-flash-next
@@ -276,7 +277,8 @@ else
   expect_profile_value qwen3 "$P3" ASSERTIONS_OK true
   expect_profile_value qwen3 "$P3" BUILTIN_REPO peonist-ai/halogen-qwen3.8-flash-next
   expect_profile_value qwen3 "$P3" BUILTIN_REVISION "$p3rev"
-  expect_profile_value qwen3 "$P3" BUILTIN_EXCLUDE "qwen38-flash-next-w4b*,qwen38-flash-next-ht43*"
+  expect_profile_key qwen3 "$P3" BUILTIN_EXCLUDE
+  expect_profile_value qwen3 "$P3" EXCLUDE "$p3builtin_exclude"
   expect_profile_value qwen3 "$P3" MOUNTS_CURRENT true
   expect_profile_value qwen3 "$P3" PRECHECK_CURRENT true
   expect_profile_value qwen3 "$P3" MOUNTS_TOKENIZER true
@@ -294,11 +296,7 @@ else
     fail "qwen3: profile revision is empty"
   fi
   expect_profile_value qwen3 "$P3" TARGET_REVISION "$p3rev"
-  if [ "$p3count" = "2" ]; then
-    ok "qwen3: profile exclude count is 2"
-  else
-    fail "qwen3: profile exclude count expected 2, got '$p3count'"
-  fi
+  expect_profile_value qwen3 "$P3" EXCLUDE_COUNT "$p3builtin_exclude_count"
 
   expect_profile_value qwen4 "$P4" MODELS_DIR /var/lib/halogen/models/qwen4-35b-a3b-ht4
   expect_profile_value qwen4 "$P4" REPO peonist-ai/halogen-qwen4-35b-a3b-ht4
@@ -411,8 +409,14 @@ expect_profile_value qwen4-rootless "$P4R" MODELS_BASE_DIR /srv/alt/models
 
   expect_profile_value unversioned "$PUNVERSIONED" MODELS_DIR /var/lib/halogen/models/qwen38-flash-next
   expect_profile_value unversioned "$PUNVERSIONED" PRECHECK_CURRENT false
-  expect_profile_contains unversioned "$PUNVERSIONED" "--exclude 'qwen38-flash-next-w4b*'"
-  expect_profile_contains unversioned "$PUNVERSIONED" "--exclude 'qwen38-flash-next-ht43*'"
+  if [ "$p3builtin_exclude_count" = "0" ]; then
+    expect_profile_absent unversioned "$PUNVERSIONED" "--exclude"
+  else
+    IFS=',' read -r -a p3patterns <<< "$p3builtin_exclude"
+    for pat in "${p3patterns[@]}"; do
+      expect_profile_contains unversioned "$PUNVERSIONED" "--exclude '$pat'"
+    done
+  fi
   expect_profile_value unversioned "$PUNVERSIONED" ASSERTIONS_OK true
 
   expect_profile_contains env-override "$PENV" "HALOGEN_KV_POOL_POSITIONS=999"
@@ -448,12 +452,31 @@ else
   fail "unknown profile did not fail with the friendly message: $UNKNOWN"
 fi
 
-# 12. modelsBaseDir is required: omitting it must fail evaluation.
+# 12. modelsBaseDir is required for an enabled service: omitting it must be
+#     rejected by the module's own assertion.
 MISSING="$(nix-instantiate --eval --raw --expr 'import ./tests/profile-render.nix { modelProfile = "qwen38-flash-next"; modelsBaseDir = null; }' 2>&1 || true)"
-if printf '%s\n' "$MISSING" | grep -q 'modelsBaseDir'; then
-  ok "modelsBaseDir is required"
+if printf '%s\n' "$MISSING" | grep -qx 'ASSERTIONS_OK=false'; then
+  ok "modelsBaseDir is required when enabled"
 else
-  fail "modelsBaseDir should be required when omitted"
+  fail "modelsBaseDir should be required when omitted: $MISSING"
+fi
+
+# 13. A disabled module must evaluate without modelsBaseDir: assertions are
+#     needed only when the service is enabled.
+DISABLED="$(nix-instantiate --eval --raw --expr '
+  let
+    ev = import (toString <nixpkgs> + "/nixos/lib/eval-config.nix") {
+      system = "x86_64-linux";
+      modules = [ ./nixos/module.nix { services.halogenFlash.enable = false; } ];
+    };
+  in builtins.deepSeq (map (a: a.assertion) ev.config.assertions) (
+    if ev.config.services.halogenFlash.enable then "unexpectedly-enabled" else "evaluated"
+  )
+' 2>&1 || true)"
+if printf '%s\n' "$DISABLED" | grep -qx 'evaluated'; then
+  ok "disabled module evaluates without modelsBaseDir"
+else
+  fail "disabled module failed to evaluate without modelsBaseDir: $DISABLED"
 fi
 
 exit "$status"

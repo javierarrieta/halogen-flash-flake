@@ -105,6 +105,8 @@ let
   builtInRevision = if builtInEntry == null then "" else builtInEntry.revision or "";
   builtInExclude =
     if builtInEntry == null then "" else lib.concatStringsSep "," (builtInEntry.exclude or [ ]);
+  builtInExcludeCount =
+    if builtInEntry == null then 0 else builtins.length (builtInEntry.exclude or [ ]);
 
   boolToString = b: if b then "true" else "false";
 in
@@ -120,6 +122,7 @@ in
   BUILTIN_REPO=${builtInRepo}
   BUILTIN_REVISION=${builtInRevision}
   BUILTIN_EXCLUDE=${builtInExclude}
+  BUILTIN_EXCLUDE_COUNT=${toString builtInExcludeCount}
   ASSERTIONS_OK=${boolToString moduleAssertionsOk}
   MOUNTS_CURRENT=${boolToString (lib.hasInfix "${actualModelsDir}/current:/models:ro" exec)}
   PRECHECK_CURRENT=${boolToString (lib.hasInfix "${actualModelsDir}/current" pre)}

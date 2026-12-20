@@ -184,10 +184,22 @@ else
 fi
 SH
 chmod +x "$tmp/bin/curl"
+cp nixos/module.nix "$tmp/module.nix"
+cp nixos/module.nix "$tmp/module.before"
+cp nixos/profiles.json "$tmp/profiles.json"
+other_rev_before="$(python3 - "$tmp/profiles.json" <<'PY'
+import json
+import sys
+
+profiles = json.load(open(sys.argv[1], encoding="utf-8"))
+print(profiles["qwen4-35b-a3b-ht4"]["revision"])
+PY
+)"
 
 printf '{"p": {"repo": "other/repo", "revision": "x"}}\n' > "$tmp/missing-profiles.json"
 set +e
 missing_out="$(PATH="$tmp/bin:$PATH" \
+  MODULE="$tmp/module.nix" \
   PROFILES_FILE="$tmp/missing-profiles.json" \
   BODY_FILE="$tmp/missing-body.md" \
   TARGET=0.23.6 \
@@ -207,6 +219,7 @@ fi
 cp nixos/profiles.json "$tmp/profiles.json"
 set +e
 bump_out="$(PATH="$tmp/bin:$PATH" \
+  MODULE="$tmp/module.nix" \
   PROFILES_FILE="$tmp/profiles.json" \
   BODY_FILE="$tmp/body.md" \
   TARGET=0.23.6 \
@@ -224,11 +237,11 @@ else
   exit 1
 fi
 
-python3 - "$tmp/profiles.json" "$new_rev" <<'PY'
+python3 - "$tmp/profiles.json" "$new_rev" "$other_rev_before" <<'PY'
 import json
 import sys
 
-path, new_rev = sys.argv[1], sys.argv[2]
+path, new_rev, other_rev_before = sys.argv[1], sys.argv[2], sys.argv[3]
 profiles = json.load(open(path, encoding="utf-8"))
 tracked = profiles["qwen38-flash-next"]
 other = profiles["qwen4-35b-a3b-ht4"]
@@ -236,7 +249,17 @@ if tracked["revision"] != new_rev:
     raise SystemExit(f"FAIL: tracked revision not patched: {tracked['revision']}")
 if tracked["exclude"] != []:
     raise SystemExit(f"FAIL: tracked exclude not re-derived: {tracked['exclude']}")
-if other["revision"] != "fd1c9c83f45e645564ea18b8c151ad33f199d89d":
-    raise SystemExit(f"FAIL: other profile revision changed: {other['revision']}")
+if other["revision"] != other_rev_before:
+    raise SystemExit(
+        f"FAIL: other profile revision changed: {other['revision']} (was {other_rev_before})"
+    )
 print("ok: weights-only bump patched temp profiles copy only")
 PY
+
+if cmp -s nixos/module.nix "$tmp/module.before"; then
+  echo "ok: real nixos/module.nix untouched by bump fixture"
+else
+  echo "FAIL: bump fixture rewrote real nixos/module.nix" >&2
+  diff -u "$tmp/module.before" nixos/module.nix >&2 || true
+  exit 1
+fi

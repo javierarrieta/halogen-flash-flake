@@ -214,5 +214,27 @@ check "current collision refuses" test "$SYNC_RC" -eq 1
 check "current collision explains collision" grep -qF "collides with the legacy base-level weights layout" "$ERR"
 check "current collision leaves old tree intact" test -f "$BASE/versions/oldrev/model.hgn"
 
+# 9. An intent naming another profile must not be fetched by this unit.
+prepare_case mismatch qwen38-flash-next revtest
+printf 'profile=qwen4-35b-a3b-ht4\nrevision=revtest\n' > "$REVFILE"
+run_sync
+check "mismatched profile intent exits non-zero" test "$SYNC_RC" -ne 0
+check "mismatched profile intent names profiles" grep -qF "intent is for profile 'qwen4-35b-a3b-ht4'; this unit owns profile 'qwen38-flash-next'" "$ERR"
+check "mismatched profile intent leaves no target tree" test ! -e "$BASE/qwen38-flash-next"
+check "mismatched profile intent leaves no current link" test ! -L "$BASE/qwen38-flash-next/current"
+
+# 10. Another profile literally named `versions` is not mistaken for the legacy
+#     base-level layout when switching to a different profile.
+prepare_case versions-sibling qwen38-flash-next revtest
+mkdir -p "$BASE/versions/versions/oldrev"
+printf 'weights\n' > "$BASE/versions/versions/oldrev/model.hgn"
+ln -s "$BASE/versions/versions/oldrev" "$BASE/versions/current"
+run_sync
+check "versions profile tree not legacy refusal" test "$SYNC_RC" -eq 0
+check "versions profile tree no legacy message" not_grep "legacy versioned" "$ERR"
+check "versions profile tree intact" test -f "$BASE/versions/versions/oldrev/model.hgn"
+check "versions profile current intact" test "$(readlink "$BASE/versions/current")" = "$BASE/versions/versions/oldrev"
+check "new profile fetched independently" test "$(readlink "$BASE/qwen38-flash-next/current")" = "$BASE/qwen38-flash-next/versions/revtest"
+
 echo "weights guard: pass=$passes fail=$failures"
 [ "$failures" -eq 0 ]

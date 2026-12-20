@@ -194,6 +194,14 @@ let
       echo "halogen-weights: $targetRevisionFile not readable; nothing to do" >&2
       exit 1
     fi
+    # An old unit definition can be triggered against a new intent before
+    # switch-to-configuration reloads it. It must not fetch another profile's
+    # intent into its own tree; defer to the reloaded unit instead.
+    intentProfile="$(sed -n 's/^profile=//p' "$targetRevisionFile" | tr -d '[:space:]')"
+    if [ -n "$intentProfile" ] && [ "$intentProfile" != ${lib.escapeShellArg cfg.modelProfile} ]; then
+      echo "halogen-weights: intent is for profile '$intentProfile'; this unit owns profile '${cfg.modelProfile}'; refusing to fetch and deferring to the reloaded unit" >&2
+      exit 1
+    fi
     revision="$(sed -n 's/^revision=//p' "$targetRevisionFile" | tr -d '[:space:]')"
     if [ -z "$revision" ]; then
       echo "halogen-weights: $targetRevisionFile has no revision; refusing to guess" >&2
@@ -238,7 +246,14 @@ let
       # below). A base/versions directory is legacy unless it is this profile's
       # own directory (profile named `versions`).
       [ -L "$baseDir/current" ] && return 0
-      [ "$baseDir/versions" != "$modelsDir" ] && [ -d "$baseDir/versions" ] && return 0
+      if [ "$baseDir/versions" != "$modelsDir" ] && [ -d "$baseDir/versions" ]; then
+        # A profile literally named `versions` owns $baseDir/versions with its
+        # own versions/ child and current symlink; that is another profile's
+        # private tree, not the legacy base-level layout.
+        if [ ! -L "$baseDir/versions/current" ] && [ ! -d "$baseDir/versions/versions" ]; then
+          return 0
+        fi
+      fi
       return 1
     }
 
@@ -861,6 +876,7 @@ in
 
     modelsBaseDir = lib.mkOption {
       type = lib.types.str;
+      default = "";
       example = "/opt/llm/halogen/models";
       apply =
         d:
@@ -1068,6 +1084,10 @@ in
       services.halogenFlash.profiles = lib.mapAttrs (
         _: profile: lib.mapAttrs (_: value: lib.mkDefault value) profile
       ) builtInProfiles;
+    }
+    # Assertions are forced even when the service is disabled, so keep them
+    # behind cfg.enable: modelsBaseDir is required only for an enabled service.
+    (lib.mkIf cfg.enable {
       assertions = [
         {
           assertion = cfg.modelsBaseDir != "" && lib.hasPrefix "/" cfg.modelsBaseDir;
@@ -1084,7 +1104,7 @@ in
           message = "services.halogenFlash.profiles: profile names must be safe slugs (letters, digits, ., _, -).";
         }
       ];
-    }
+    })
     # Explicit unit names (no mapAttrsToList over dynamic keys): keeps the
     # merge plain attrsets, which is what the current NixOS module system
     # handles without trouble.
