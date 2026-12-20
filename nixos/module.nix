@@ -843,7 +843,7 @@ in
 
     image = lib.mkOption {
       type = lib.types.str;
-      default = "ghcr.io/peonist-ai/halogen-flash-server:0.23.6@sha256:983091a58b0f25682ee8d2cea63addfdd5469c5c0dba62723a108a51a0a1bd54";
+      default = "ghcr.io/peonist-ai/halogen-flash-server:0.23.9@sha256:1786cac855750c1efb370f30347cb218d971f8cc9f1fe9612a4052edbcc4ed8f";
       description = ''
         Full container-image reference for the release build. Both units in
         split mode run this one reference on purpose: an API older than the
