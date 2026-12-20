@@ -52,6 +52,21 @@
 #     it would make every bump after the first silently do nothing.
 # tests/test-unit-invariance.sh asserts the first and pins the second.
 #
+# The image gets the same indirection. With `pull.enable` the role units run a
+# CONSTANT local tag (`localImage`) and only the pull unit resolves `cfg.image`
+# (from `/etc/halogen-flash/desired-image`). An image bump then changes neither
+# the role units nor the pull unit text, so switch-to-configuration restarts
+# nothing: the path unit starts the pull, it pulls and tags while the old
+# container keeps serving, and only then restarts the server once onto the new
+# bytes. The pull unit runs as root so it can issue that restart, dropping to
+# `user` for podman itself because rootless podman stores images per user.
+#
+# The pull failure path is also deliberately non-fatal to a switch: the script
+# exits 0 for expected failures and records `halogen_image_state`, and a timer
+# retries. switch-to-configuration counts any failed job or failed/auto-restart
+# unit as exit 4, so leaving the pull unit failed would fail the deploy that
+# merely rewrote the intent (issue #84).
+#
 # Disk is capped at TWO versions: the sync unit prunes every version dir that
 # is not the live one before it starts a fetch, so a revision bump never needs
 # room for three. That prune is unchanged and load-bearing.
@@ -580,6 +595,15 @@ let
         digest = "";
       };
 
+  # The reference the ROLE units run. Deliberately not `cfg.image`: naming the
+  # reviewed digest there puts it in the role unit's ExecStart, and
+  # switch-to-configuration restarts any unit whose generated text changed. The
+  # pull unit resolves the desired image, publishes it under this constant tag,
+  # and restarts the role units once the bytes are local, so the outage is the
+  # weight load only. Same shape as `current` for the weights tree.
+  localImage = "localhost/halogen-flash-server:pinned";
+  runImage = if cfg.pull.enable then localImage else cfg.image;
+
   # Shared by the role units and the pull unit. Rootless podman needs $HOME
   # (its storage lives under it) and XDG_RUNTIME_DIR (systemd sets neither
   # for system units with User=); root runs need neither.
@@ -591,57 +615,219 @@ let
     "XDG_RUNTIME_DIR=/run/user/${toString config.users.users.${cfg.user}.uid}"
   ];
 
-  # Pull the pinned image, but never let a dead registry take the server
-  # down. If the pull fails and the exact artifact is already in local
-  # storage, those are the same bytes we would have pulled, so succeed
-  # anyway. With a digest-pinned `image` that equivalence is provable; with
-  # a bare tag it is a guess, which is what the `pull` warning is about.
+  # Pull the pinned image, but never let a dead registry take the server or
+  # the deploy down. If the pull fails and the exact artifact is already in
+  # local storage, those are the same bytes we would have pulled, so succeed
+  # anyway. With a digest-pinned `image` that equivalence is provable; with a
+  # bare tag it is a guess, which is what the `pull` warning is about.
   #
-  # Retries live here rather than in systemd Restart=, which is not
-  # meaningful for a Type=oneshot unit.
+  # This unit deliberately exits 0 for every expected outcome (success, local
+  # fallback, registry failure, malformed intent) and records the real state in
+  # `halogen_image_state`. systemd's switch-to-configuration counts any failed
+  # unit job or any unit left in failed/auto-restart state at the end of the
+  # switch as exit 4, so exiting non-zero here turns a self-healing registry
+  # blip into a failed deploy (issue #84). A timer retries instead of systemd
+  # Restart=, which would leave the unit failed/auto-restarting and re-enter
+  # that same exit-4 path.
   pullScript = ''
     set -u
-    podman="${podmanPkg}/bin/podman"
-    attempts=3
-    n=1
 
-    while [ "$n" -le "$attempts" ]; do
-      if "$podman" pull --quiet "$HALOGEN_IMAGE"; then
-        echo "halogen-flash: pulled $HALOGEN_IMAGE"
-        exit 0
-      fi
-      echo "halogen-flash: pull attempt $n/$attempts failed for $HALOGEN_IMAGE" >&2
-      n=$((n + 1))
-      if [ "$n" -le "$attempts" ]; then sleep 15; fi
-    done
+    # Rootless podman keeps images in the service user's storage, so the pull
+    # and tag must run as that user; the restart needs root. This unit is
+    # therefore root and drops for podman only. As root the drop prefix is empty.
+    podman() {
+      ${lib.optionalString (cfg.user != "root")
+        ''${pkgs.util-linux}/bin/runuser -u "$HALOGEN_SERVICE_USER" -- ${pkgs.coreutils}/bin/env HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" ''
+      }${podmanPkg}/bin/podman "$@"
+    }
+    podman_pull() {
+      ${lib.optionalString (cfg.user != "root")
+        ''${pkgs.util-linux}/bin/runuser -u "$HALOGEN_SERVICE_USER" -- ${pkgs.coreutils}/bin/env HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" ''
+      }${pkgs.coreutils}/bin/timeout 300 ${podmanPkg}/bin/podman "$@"
+    }
 
-    if [ -n "$HALOGEN_DIGEST" ]; then
-      if "$podman" images --no-trunc --format '{{.Id}}' | grep -qxF "$HALOGEN_DIGEST"; then
-        echo "halogen-flash: pull failed, pinned digest already in local storage"
-        exit 0
-      fi
-    elif "$podman" image exists "$HALOGEN_IMAGE"; then
-      echo "halogen-flash: pull failed, tag already in local storage (mutable tag: not necessarily current)" >&2
+    sleepBin="${pkgs.coreutils}/bin/sleep"
+    grepBin="${pkgs.gnugrep}/bin/grep"
+    systemctl="${pkgs.systemd}/bin/systemctl"
+    restartUnits=${lib.escapeShellArg (lib.concatMapStringsSep " " (u: u + ".service") roleUnitNames)}
+
+    imageFile=''${HALOGEN_IMAGE_FILE:-/etc/halogen-flash/desired-image}
+    stateDir=''${HALOGEN_STATE_DIR:-/var/lib/halogen-flash}
+    markerFile="$stateDir/published-image-id"
+    pulledFile="$stateDir/pulled-image"
+
+    textfileDir=${lib.escapeShellArg cfg.metricsTextfileDir}
+    metricPublished=""
+    write_metric() {
+      [ -n "$textfileDir" ] || return 0
+      mkdir -p "$textfileDir"
+      {
+        if [ -n "''${digest:-}" ]; then
+          printf 'halogen_image_desired_digest_info{digest="%s"} 1\n' "$digest"
+        fi
+        printf 'halogen_image_state{state="%s"} 1\n' "$1"
+      } > "$textfileDir/halogen-image.prom.tmp.$$"
+      mv "$textfileDir/halogen-image.prom.tmp.$$" "$textfileDir/halogen-image.prom"
+      metricPublished="$1"
+    }
+
+    # Exit 0 on both normal exit and unexpected shell errors: the timer owns
+    # retries, and a non-zero exit here is what fails a switch. Explicit states
+    # above set metricPublished, so the trap only fills in the generic failed
+    # state for a run that died before it could report.
+    trap 'if [ -z "$metricPublished" ]; then write_metric failed; fi; exit 0' EXIT
+    trap 'exit 0' TERM
+
+    image=""
+    digest=""
+    if [ ! -r "$imageFile" ]; then
+      echo "halogen-flash: cannot read $imageFile" >&2
+      write_metric config_failed
+      exit 0
+    fi
+    while IFS='=' read -r key value; do
+      case "$key" in
+        image) image="$value" ;;
+        digest) digest="$value" ;;
+      esac
+    done < "$imageFile"
+    if [ -z "$image" ]; then
+      echo "halogen-flash: $imageFile has no image= line" >&2
+      write_metric config_failed
       exit 0
     fi
 
-    echo "halogen-flash: pull failed and $HALOGEN_IMAGE is not available locally" >&2
-    exit 1
+    digest_is_local() {
+      [ -n "$digest" ] || return 1
+      podman images --digests --format '{{.Digest}}' | "$grepBin" -qxF "$digest"
+    }
+
+    pulledAlready=0
+    # Skip the pull only when the exact desired reference resolves locally.
+    # A digest that merely appears elsewhere in local storage (for example
+    # under the local tag or another repository) cannot satisfy the publish
+    # step's `podman image exists "$image"` check, so it must not skip the
+    # pull: doing so would wedge the reconciler on pull_failed forever.
+    if [ -n "$digest" ] && podman image exists "$image"; then
+      echo "halogen-flash: pinned image for $image is already in local storage"
+      pulledAlready=1
+    elif [ -z "$digest" ] && [ -r "$pulledFile" ] && [ "$(cat "$pulledFile")" = "$image" ] \
+         && podman image exists "$image"; then
+      echo "halogen-flash: $image already pulled and present locally"
+      pulledAlready=1
+    fi
+
+    if [ "$pulledAlready" -ne 1 ]; then
+      attempts=3
+      n=1
+      pulled=0
+
+      while [ "$n" -le "$attempts" ]; do
+        if podman_pull pull --quiet "$image"; then
+          echo "halogen-flash: pulled $image"
+          pulled=1
+          break
+        fi
+        echo "halogen-flash: pull attempt $n/$attempts failed for $image" >&2
+        n=$((n + 1))
+        if [ "$n" -le "$attempts" ]; then "$sleepBin" 15; fi
+      done
+
+      if [ "$pulled" -ne 1 ]; then
+        if [ -n "$digest" ]; then
+          if digest_is_local; then
+            echo "halogen-flash: pull failed, pinned digest already in local storage"
+          else
+            echo "halogen-flash: pull failed and $image is not available locally" >&2
+            write_metric pull_failed
+            exit 0
+          fi
+        elif podman image exists "$image"; then
+          echo "halogen-flash: pull failed, tag already in local storage (mutable tag: not necessarily current)" >&2
+        else
+          echo "halogen-flash: pull failed and $image is not available locally" >&2
+          write_metric pull_failed
+          exit 0
+        fi
+      fi
+    fi
+
+    # Publish the pinned bytes under the constant tag the role units run.
+    pinnedId=""
+    if podman image exists "$image"; then
+      pinnedId="$(podman image inspect --format '{{.Id}}' "$image")"
+    fi
+    if [ -z "$pinnedId" ]; then
+      echo "halogen-flash: $image is not in local storage; cannot publish $HALOGEN_LOCAL_IMAGE" >&2
+      write_metric pull_failed
+      exit 0
+    fi
+    previousId=""
+    if podman image exists "$HALOGEN_LOCAL_IMAGE"; then
+      previousId="$(podman image inspect --format '{{.Id}}' "$HALOGEN_LOCAL_IMAGE")"
+    fi
+    if [ "$previousId" != "$pinnedId" ]; then
+      if ! podman tag "$pinnedId" "$HALOGEN_LOCAL_IMAGE"; then
+        echo "halogen-flash: could not tag $pinnedId as $HALOGEN_LOCAL_IMAGE" >&2
+        write_metric pull_failed
+        exit 0
+      fi
+    fi
+
+    mkdir -p "$stateDir"
+    if ! printf '%s\n' "$image" > "$pulledFile"; then
+      echo "halogen-flash: could not record $pulledFile; timer fast paths will fall back to inspecting storage" >&2
+    fi
+
+    # A hand-off fails recoverably only if the restart is retried even when the
+    # tag already matches the new image. Three states: <id> completed,
+    # pending:<id> restart owed, absent adopted as completed (a host updating
+    # the module has a live server already on the tag, and restarting it is the
+    # weight-load outage this indirection exists to avoid).
+    published=""
+    if [ -r "$markerFile" ]; then
+      published="$(cat "$markerFile")"
+    fi
+    if [ "$previousId" = "$pinnedId" ] && { [ "$published" = "$pinnedId" ] || [ -z "$published" ]; }; then
+      echo "halogen-flash: $HALOGEN_LOCAL_IMAGE already names $image and the role units already restarted onto it; server left alone"
+      write_metric ok
+      exit 0
+    fi
+    echo "halogen-flash: $HALOGEN_LOCAL_IMAGE -> $image"
+
+    if [ -n "$restartUnits" ]; then
+      # try-restart never starts a server that is down (on boot the role unit is
+      # still queued behind this one and starts on localImage itself). --no-block
+      # avoids waiting on a job the switch transaction is itself running.
+      if ! printf 'pending:%s\n' "$pinnedId" > "$markerFile"; then
+        echo "halogen-flash: could not write $markerFile; a failed hand-off will not be retried" >&2
+      fi
+      echo "halogen-flash: restarting $restartUnits to load the new image"
+      if ! "$systemctl" try-restart --no-block $restartUnits; then
+        echo "halogen-flash: restart of $restartUnits failed" >&2
+        write_metric restart_failed
+        exit 0
+      fi
+    fi
+    if ! printf '%s\n' "$pinnedId" > "$markerFile"; then
+      echo "halogen-flash: could not record the completed hand-off in $markerFile; the next timer tick may restart once more" >&2
+    fi
+    write_metric ok
+    exit 0
   '';
 
   mkRoleUnit = roleName: {
     description = "halogen-flash-server (${roleName})";
     wantedBy = [ "multi-user.target" ];
     after =
-      # The pull unit is a soft dependency: ordering only. A pull timeout
-      # (e.g. when the ~112 GiB weights fetch saturates disk IO) must NOT
-      # cascade into a role-unit failure, so this is After= (ordering) not
-      # Requires= (hard dependency). It exits 0 when the pinned artifact is
-      # already local, so this does not make boot contingent on the registry
-      # being reachable.
+      # The pull unit is a soft dependency only: ordering so a fresh start or
+      # an image bump waits for the image to land, but Wants= (not Requires=).
+      # The pull script itself exits 0 on every expected failure and reports
+      # through its metric, so this cannot cascade a registry outage into a
+      # failed switch job (issue #84).
       (lib.optionals cfg.pull.enable [ "halogen-flash-pull.service" ])
       # No edge on halogen-flash-weights.service: the fetch is a background
-      # reconciler now, and ordering here would let a multi-hour download delay
+      # reconciler, and ordering here would let a multi-hour download delay
       # a server restart. ExecStartPre's `test -d` is the only guard -- on a
       # fresh host with no weights the unit fails loudly and retries, which is
       # the same contract the pull unit has for a missing image.
@@ -652,10 +838,6 @@ let
     wants =
       (lib.optionals (cfg.download.enable || cfg.pull.enable) [ "network-online.target" ])
       # The pull unit — Wants= (not Requires=): see the `after` comment above.
-      # If the pull unit is already done (success or failure) when this unit
-      # starts, systemd starts this unit anyway. If the image is missing, the
-      # podman ExecStart fails and Restart=on-failure retries until the pull
-      # completes and the image lands.
       ++ (lib.optionals cfg.pull.enable [ "halogen-flash-pull.service" ]);
     serviceConfig = {
       User = cfg.user;
@@ -714,7 +896,7 @@ let
       ExecStart =
         let
           argv = roleArgs roleName ++ [
-            cfg.image
+            runImage
             roleName
           ];
         in
@@ -826,7 +1008,9 @@ in
         `halogen-flash-weights.path` when the declared intent changes, not by
         the switch; switching `modelProfile` changes the sync unit's
         profile-derived paths and may run the initial fetch during activation
-        (see `download.toVersionedDir`).
+        (see `download.toVersionedDir`). The pull unit also runs as root so it
+        can restart the role units after publishing the new image; it drops to
+        `user` only for podman, because rootless image storage is per-user.
       '';
     };
 
@@ -845,47 +1029,75 @@ in
       type = lib.types.str;
       default = "ghcr.io/peonist-ai/halogen-flash-server:0.23.6@sha256:983091a58b0f25682ee8d2cea63addfdd5469c5c0dba62723a108a51a0a1bd54";
       description = ''
-        Full container-image reference for the release build. Both units in
-        split mode run this one reference on purpose: an API older than the
-        engine silently mis-routes requests (upstream issue #26).
+        Full container-image reference for the release build. The role units run
+        one reference on purpose (with `pull.enable`, the constant local tag
+        this reference is published into): an API older than the engine
+        silently mis-routes requests (upstream issue #26).
 
         Prefer the digest-pinned form `name:tag@sha256:<digest>`. It is
-        what makes `pull.enable` safe: the running container is then
-        provably the artifact that was reviewed, and the pull unit's
-        offline fallback ("already in local storage") means the same bytes
-        rather than whatever a mutable tag last pointed at. The bump script
-        in this repo writes the pinned form for you.
+        what makes `pull.enable` safe: the pull unit's offline fallback
+        ("already in local storage") then means the same bytes rather than
+        whatever a mutable tag last pointed at. The bump script in this repo
+        writes the pinned form for you.
 
-        Without `pull.enable`, the image is used as-is and never fetched:
-        bump this option, `podman pull` it as `user`, then restart.
+        With `pull.enable`, this reference is resolved by the pull unit from
+        `/etc/halogen-flash/desired-image`; the role units run the constant
+        local tag instead, so bumping the image does not rewrite or restart
+        them. Without `pull.enable`, the image is used as-is in the role units
+        and never fetched: bump this option, `podman pull` it as `user`, then
+        restart.
       '';
     };
 
     pull = lib.mkOption {
       type = lib.types.submodule {
         options.enable = lib.mkEnableOption ''
-          a oneshot unit that pulls the image before the server units start
+          a background reconciler that pulls the image and retries on a timer
         '';
       };
       default = {
         enable = false;
       };
       description = ''
-        When enabled, `halogen-flash-pull.service` runs before the role
-        units and pulls `image` as `user` — which matters for rootless
-        setups, where a root `podman pull` would land in the wrong store.
+        When enabled, `halogen-flash-pull.service` pulls `image` as `user` —
+        which matters for rootless setups, where a root `podman pull` would
+        land in the wrong store. The desired reference is written to
+        `/etc/halogen-flash/desired-image` on activation; the pull unit reads
+        it at run time, so an image bump changes only that intent file, not the
+        unit text switch-to-configuration would restart. A path unit triggers
+        the pull immediately on a change and a timer retries it.
 
-        The unit retries three times, and still succeeds if the pull fails
-        while the exact artifact is already in local storage, so a reboot
-        during a registry outage keeps the server up. If the artifact is
-        neither pullable nor present, the unit fails and retries on a
-        bounded schedule (`Restart=on-failure`, 10 attempts in 10 minutes).
-        The role units order after it (`After=`) but do not `Requires=` it,
-        so a pull timeout — e.g. disk IO starved by a concurrent weight-tree
-        fetch — cannot stop a server that is already running. The
-        role units' own `Restart=on-failure` keeps retrying until the image
-        lands, which is a loud failure the host health gate sees rather than
-        a silently stale container.
+        The pull unit also publishes the resolved bytes under the constant
+        local tag (`localhost/halogen-flash-server:pinned`) the role units run,
+        and restarts them once the tag moves (or an earlier hand-off did not
+        complete). An image bump therefore leaves the role units byte-identical,
+        so switch-to-configuration does not restart the server while the image
+        downloads; it starts the server once the new bytes are local. The pull
+        unit runs as root to issue that restart and drops to `user` for podman.
+
+        The unit retries three times (each pull attempt bounded), and still
+        succeeds if the pull fails while the exact artifact is already in local
+        storage, so a registry outage does not take the server down. Expected
+        failures — registry unreachable, image not local, malformed intent,
+        failed restart enqueue — exit 0 and are reported through
+        `halogen_image_state` in `metricsTextfileDir` (`ok`, `pull_failed`,
+        `restart_failed`, `config_failed`, `failed`), not through a failed unit.
+        This is deliberate: switch-to-configuration counts any failed job or
+        failed/auto-restart unit as exit 4, so a failed pull unit would fail the
+        deploy that merely rewrote the intent. The timer retries until the image
+        lands and the hand-off completes. Role units order after the pull
+        (`After=`/`Wants=`, never `Requires=`), which gives a fresh host and an
+        image bump the best chance of starting with the image already local;
+        because the pull script exits 0 even when the registry is down, that
+        ordering cannot cascade into a failed switch job. The role units' own
+        `Restart=on-failure` keeps retrying on a cold host until the image
+        lands.
+
+        A hand-off marker at `/var/lib/halogen-flash/published-image-id` records
+        `pending:<id>` while a restart is owed; deleting it while the tag is
+        current reads as an adopted completed hand-off and issues no restart.
+        `HALOGEN_STATE_DIR` and `HALOGEN_IMAGE_FILE` are internal test overrides,
+        not supported knobs.
 
         Only enable this with a digest-pinned `image`; the module warns
         otherwise.
@@ -1079,9 +1291,12 @@ in
       default = "/var/lib/node-exporter/textfiles";
       example = "";
       description = ''
-        Directory for the `halogen-weights.prom` node_exporter textfile, or ""
-        to disable metric emission. The sync unit records the desired revision,
-        the live revision, and its own state there at every transition.
+        Directory for the `halogen-weights.prom` and `halogen-image.prom`
+        node_exporter textfiles, or "" to disable metric emission. The sync
+        unit records the desired revision, the live revision, and its own state
+        there at every transition. The pull unit records
+        `halogen_image_desired_digest_info` and
+        `halogen_image_state{state="ok|pull_failed|restart_failed|config_failed|failed"}`.
 
         This exists because a decoupled fetch can fail long after the deploy
         that requested it reported success; without this the failure is
@@ -1237,45 +1452,75 @@ in
       };
     })
     (lib.mkIf (cfg.enable && cfg.pull.enable) {
+      # The declared image. Constant unit text across image bumps is what keeps
+      # switch-to-configuration from restarting the pull unit (and, with it,
+      # failing the switch) when only the reviewed image changed. Like the
+      # weights intent, this is rewritten atomically on activation.
+      environment.etc."halogen-flash/desired-image".text =
+        "image=${cfg.image}\ndigest=${imageParts.digest}\n";
+
       systemd.services."halogen-flash-pull" = {
         description = "Pull the halogen-flash-server image";
         wantedBy = [ "multi-user.target" ];
         # Deliberately NO ordering edge on halogen-flash-weights.service: that
         # unit can legitimately run for up to 2 days (~112 GiB fetch), and
-        # After= would hold the pull — and so, via the role units' After=, the
-        # server — behind the whole transfer. IO contention is handled by the
-        # pull's own retry (Restart=on-failure), not by serialising the two.
+        # After= would hold the pull behind the whole transfer.
         after = [ "network-online.target" ];
         wants = [ "network-online.target" ];
+        # Holds published-image-id (the hand-off marker) and pulled-image (the
+        # bare-tag fast path marker). systemd creates it owned by User= (root).
         serviceConfig = {
           Type = "oneshot";
-          RemainAfterExit = true;
-          # Same user as the role units: rootless podman stores the image
-          # per-user, so pulling as anyone else is useless here.
-          User = cfg.user;
+          # No RemainAfterExit: PathUnit activation is a no-op on an
+          # already-active oneshot, and the timer must be able to run it again.
+          # Root so it can restart the role units after publishing the new
+          # image; the script drops to cfg.user for podman itself because
+          # rootless podman stores images per service user.
+          User = "root";
+          StateDirectory = "halogen-flash";
+          # The desired reference is read from the intent file at run time so
+          # the unit text is identical across image values.
           Environment = unitEnvironment ++ [
-            "HALOGEN_IMAGE=${cfg.image}"
-            "HALOGEN_DIGEST=${imageParts.digest}"
+            "HALOGEN_IMAGE_FILE=/etc/halogen-flash/desired-image"
+            "HALOGEN_LOCAL_IMAGE=${localImage}"
+            "HALOGEN_SERVICE_USER=${cfg.user}"
+            "HALOGEN_STATE_DIR=/var/lib/halogen-flash"
           ];
           ExecStart = "${pkgs.writeShellScript "halogen-flash-pull" pullScript}";
           # The image is the engine + front-end only (a few GiB); the
           # ~118 GiB of weights are a separate volume and untouched
-          # here. Generous, but bounded well below the weight-fetch
-          # timeout on the sync unit.
+          # here. Each pull attempt is bounded inside the script; this is the
+          # backstop above 3 attempts plus retry sleeps.
           TimeoutStartSec = "30min";
-          # Retry on failure so an IO-starved timeout (e.g. the weights
-          # fetch saturating disk) recovers instead of leaving the image
-          # permanently absent and the role units stuck retrying.
-          Restart = "on-failure";
-          RestartSec = "60";
         };
-        # Bound the retry storm: a persistently unreachable registry or a
-        # digest that never resolves would otherwise restart every 60 s
-        # forever. Ten attempts in ten minutes rides out a transient blip
-        # without churning indefinitely.
-        unitConfig = {
-          StartLimitBurst = 10;
-          StartLimitIntervalSec = 600;
+        # Deliberately no Restart= or StartLimit*: the script exits 0 for every
+        # expected outcome and the timer below retries. systemd Restart= would
+        # leave this unit in failed/auto-restart state, which
+        # switch-to-configuration also treats as a failed switch.
+      };
+
+      # The trigger. The deploy only rewrites the intent file; this notices and
+      # starts the pull outside the switch transaction.
+      systemd.paths."halogen-flash-image" = {
+        description = "Watch the declared halogen-flash image";
+        wantedBy = [ "multi-user.target" ];
+        pathConfig = {
+          PathChanged = "/etc/halogen-flash/desired-image";
+          Unit = "halogen-flash-pull.service";
+        };
+      };
+
+      # Retry after a failed pull without systemd Restart=. The script fast
+      # paths when the desired image is already local, so an idle tick does no
+      # network work.
+      systemd.timers."halogen-flash-pull" = {
+        description = "Retry pulling the halogen-flash-server image";
+        wantedBy = [ "multi-user.target" ];
+        timerConfig = {
+          Unit = "halogen-flash-pull.service";
+          OnBootSec = "5min";
+          OnUnitActiveSec = "5min";
+          AccuracySec = "30s";
         };
       };
     })

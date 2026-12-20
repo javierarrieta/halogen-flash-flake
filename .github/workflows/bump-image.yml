@@ -293,5 +293,12 @@ jobs:
         # instead of duplicating or deleting legacy weights.
         run: ./tests/test-weights-guard.sh
 
+      - name: Pull failure is non-fatal to the switch
+        # Renders the pull units/script and executes it against stub podman:
+        # image bumps must not rewrite the role/pull units, registry failure
+        # must exit 0 and report through the image metric, and hand-off/tag
+        # failure paths must stay retryable without failing a switch.
+        run: ./tests/test-pull-nonfatal.sh
+
       - name: Flake check
         run: nix flake check --no-build

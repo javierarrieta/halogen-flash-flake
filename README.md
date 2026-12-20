@@ -37,7 +37,7 @@ services.halogenFlash = {
   mode = "all";                            # or "split" — see below
   modelsBaseDir = "/opt/llm/models";     # required; effective dir is <modelsBaseDir>/<modelProfile>
   download.enable = true;               # weights fetched on the host, not in the container
-  pull.enable = true;                   # pull the digest-pinned image before start
+  pull.enable = true;                   # pull the digest-pinned image and retry in the background
 };
 ```
 
