@@ -184,7 +184,29 @@ case "$url" in
   *"/tags/list"*) payload='{"tags":["0.23.6"]}' ;;
   *"/manifests/"*) payload='' ;;
   *"/tree/"*)
-    if [ -n "${STUB_NEW_TREE_REV:-}" ] && [[ "$url" == *"/tree/${STUB_NEW_TREE_REV}"* ]]; then
+    tree_repo="${url#*huggingface.co/api/models/}"
+    tree_repo="${tree_repo%%/tree/*}"
+    tree_rev="${url#*/tree/}"
+    tree_rev="${tree_rev%%\?*}"
+    if [ "$tree_repo" = "peonist-ai/halogen-qwen3.8-flash-next" ] \
+       && { [ -n "${STUB_QWEN38_NEW_TREE_FILE:-}" ] || [ -n "${STUB_QWEN38_OLD_TREE_FILE:-}" ]; }; then
+      if [ -n "${STUB_QWEN38_NEW_TREE_REV:-}" ] && [ "$tree_rev" = "$STUB_QWEN38_NEW_TREE_REV" ]; then
+        payload="$(cat "$STUB_QWEN38_NEW_TREE_FILE")"
+      elif [ -n "${STUB_QWEN38_OLD_TREE_FILE:-}" ]; then
+        payload="$(cat "$STUB_QWEN38_OLD_TREE_FILE")"
+      else
+        payload='[]'
+      fi
+    elif [ "$tree_repo" = "peonist-ai/halogen-qwen4-35b-a3b-ht4" ] \
+         && { [ -n "${STUB_QWEN4_NEW_TREE_FILE:-}" ] || [ -n "${STUB_QWEN4_OLD_TREE_FILE:-}" ]; }; then
+      if [ -n "${STUB_QWEN4_NEW_TREE_REV:-}" ] && [ "$tree_rev" = "$STUB_QWEN4_NEW_TREE_REV" ]; then
+        payload="$(cat "$STUB_QWEN4_NEW_TREE_FILE")"
+      elif [ -n "${STUB_QWEN4_OLD_TREE_FILE:-}" ]; then
+        payload="$(cat "$STUB_QWEN4_OLD_TREE_FILE")"
+      else
+        payload='[]'
+      fi
+    elif [ -n "${STUB_NEW_TREE_REV:-}" ] && [[ "$url" == *"/tree/${STUB_NEW_TREE_REV}"* ]]; then
       payload="$(cat "${STUB_NEW_TREE_FILE}")"
     elif [ -n "${STUB_OLD_TREE_FILE:-}" ]; then
       payload="$(cat "${STUB_OLD_TREE_FILE}")"
@@ -373,8 +395,11 @@ import sys
 
 path, qwen38_cur, qwen4_new = sys.argv[1], sys.argv[2], sys.argv[3]
 profiles = json.load(open(path, encoding="utf-8"))
+base = json.load(open("nixos/profiles.json", encoding="utf-8"))
 if profiles["qwen38-flash-next"]["revision"] != qwen38_cur:
     raise SystemExit("FAIL: qwen3.8 revision changed on a qwen4-only bump")
+if profiles["qwen38-flash-next"]["exclude"] != base["qwen38-flash-next"]["exclude"]:
+    raise SystemExit("FAIL: qwen3.8 excludes changed on a qwen4-only bump")
 if profiles["qwen4-35b-a3b-ht4"]["revision"] != qwen4_new:
     raise SystemExit(
         f"FAIL: qwen4 revision not patched: {profiles['qwen4-35b-a3b-ht4']['revision']}"
@@ -391,6 +416,55 @@ PY
 cp nixos/profiles.json "$tmp/profiles.json"
 qwen38_new="eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 qwen4_new_b="ffffffffffffffffffffffffffffffffffffffff"
+python3 - "$tmp/qwen38-old-tree.json" "$tmp/qwen38-new-tree.json" \
+  "$tmp/qwen4-old-tree.json" "$tmp/qwen4-new-tree.json" <<'PY'
+import json
+import sys
+
+q38_old, q38_new, q4_old, q4_new = sys.argv[1:5]
+
+
+def entry(path, size, oid):
+    return {
+        "type": "file",
+        "path": path,
+        "size": size,
+        "lfs": {"oid": oid * 64, "size": size},
+    }
+
+
+# qwen3.8: one exclusion pattern stays active, one goes stale, and a new
+# large checkpoint is auto-excluded.
+json.dump(
+    [
+        entry("qwen38-model.hgn", 1024**3, "1"),
+        entry("qwen38-flash-next-w4b-old.hgn", 2 * 1024**3, "2"),
+        entry("qwen38-flash-next-ht43-old.hgn", 2 * 1024**3, "3"),
+    ],
+    open(q38_old, "w", encoding="utf-8"),
+)
+json.dump(
+    [
+        entry("qwen38-model.hgn", 1024**3, "1"),
+        entry("qwen38-flash-next-w4b-shard.hgn", 2 * 1024**3, "4"),
+        entry("qwen38-newcheckpoint.hgn", 3 * 1024**3, "5"),
+    ],
+    open(q38_new, "w", encoding="utf-8"),
+)
+
+# qwen4: empty initial exclude list, one new large checkpoint appears.
+json.dump(
+    [entry("qwen4-model.hgn", 1024**3, "6")],
+    open(q4_old, "w", encoding="utf-8"),
+)
+json.dump(
+    [
+        entry("qwen4-model.hgn", 1024**3, "6"),
+        entry("qwen4-newcheckpoint.hgn", 4 * 1024**3, "7"),
+    ],
+    open(q4_new, "w", encoding="utf-8"),
+)
+PY
 set +e
 both_out="$(env -u WEIGHTS_REPO -u WEIGHTS_REPOS \
   PATH="$tmp/bin:$PATH" \
@@ -400,14 +474,26 @@ both_out="$(env -u WEIGHTS_REPO -u WEIGHTS_REPOS \
   TARGET=0.23.6 \
   STUB_QWEN38_SHA="$qwen38_new" \
   STUB_QWEN4_SHA="$qwen4_new_b" \
+  STUB_QWEN38_NEW_TREE_REV="$qwen38_new" \
+  STUB_QWEN38_NEW_TREE_FILE="$tmp/qwen38-new-tree.json" \
+  STUB_QWEN38_OLD_TREE_FILE="$tmp/qwen38-old-tree.json" \
+  STUB_QWEN4_NEW_TREE_REV="$qwen4_new_b" \
+  STUB_QWEN4_NEW_TREE_FILE="$tmp/qwen4-new-tree.json" \
+  STUB_QWEN4_OLD_TREE_FILE="$tmp/qwen4-old-tree.json" \
   ./scripts/bump-image.sh 2>&1)"
 both_rc=$?
 set -e
 if [ "$both_rc" -eq 0 ] \
    && printf '%s\n' "$both_out" | grep -qF 'weights_changed=true' \
    && printf '%s\n' "$both_out" | grep -qF 'branch=bump/halogen-weights-eeeeeee-fffffff' \
+   && printf '%s\n' "$both_out" | grep -qF 'download_gib=2.0' \
+   && printf '%s\n' "$both_out" | grep -qF 'exclude_added=2' \
+   && printf '%s\n' "$both_out" | grep -qF 'exclude_dropped=1' \
    && grep -qF '#### `qwen38-flash-next`' "$tmp/body-both.md" \
-   && grep -qF '#### `qwen4-35b-a3b-ht4`' "$tmp/body-both.md"; then
+   && grep -qF '#### `qwen4-35b-a3b-ht4`' "$tmp/body-both.md" \
+   && [ "$(grep -cF '#### Download exclusions (re-derived for the new tree)' "$tmp/body-both.md")" -eq 2 ] \
+   && grep -qF 'qwen38-newcheckpoint.hgn' "$tmp/body-both.md" \
+   && grep -qF 'qwen4-newcheckpoint.hgn' "$tmp/body-both.md"; then
   echo "ok: both-profiles bump writes one PR body with both sections"
 else
   echo "FAIL: both-profiles bump (rc=$both_rc): $both_out" >&2
@@ -424,11 +510,23 @@ if profiles["qwen38-flash-next"]["revision"] != qwen38_new:
     raise SystemExit("FAIL: qwen3.8 revision not patched when both profiles moved")
 if profiles["qwen4-35b-a3b-ht4"]["revision"] != qwen4_new:
     raise SystemExit("FAIL: qwen4 revision not patched when both profiles moved")
-print("ok: both-profiles bump patched both revisions")
+if profiles["qwen38-flash-next"]["exclude"] != [
+    "qwen38-flash-next-w4b*",
+    "qwen38-newcheckpoint.hgn",
+]:
+    raise SystemExit(
+        f"FAIL: qwen3.8 exclude not re-derived when both moved: {profiles['qwen38-flash-next']['exclude']}"
+    )
+if profiles["qwen4-35b-a3b-ht4"]["exclude"] != ["qwen4-newcheckpoint.hgn"]:
+    raise SystemExit(
+        f"FAIL: qwen4 exclude not re-derived when both moved: {profiles['qwen4-35b-a3b-ht4']['exclude']}"
+    )
+print("ok: both-profiles bump patched both revisions and exclusions")
 PY
 
 # A docs-only commit on qwen4 is skipped without patching qwen4 or qwen3.8.
 cp nixos/profiles.json "$tmp/profiles.json"
+rm -f "$tmp/body-docs.md"
 qwen4_new_c="9999999999999999999999999999999999999999"
 python3 - "$tmp/same-tree.json" <<'PY'
 import json
@@ -461,10 +559,12 @@ docs_out="$(env -u WEIGHTS_REPO -u WEIGHTS_REPOS \
 docs_rc=$?
 set -e
 if [ "$docs_rc" -eq 0 ] \
+   && printf '%s\n' "$docs_out" | grep -qF 'changed=false' \
    && printf '%s\n' "$docs_out" | grep -qF 'weights_changed=false' \
    && printf '%s\n' "$docs_out" | grep -qF 'weights_noop=true' \
    && printf '%s\n' "$docs_out" | grep -qF 'qwen4-35b-a3b-ht4' \
-   && printf '%s\n' "$docs_out" | grep -qF 'skipped (docs-only)'; then
+   && printf '%s\n' "$docs_out" | grep -qF 'skipped (docs-only)' \
+   && [ ! -e "$tmp/body-docs.md" ]; then
   echo "ok: qwen4 docs-only commit is skipped"
 else
   echo "FAIL: qwen4 docs-only commit (rc=$docs_rc): $docs_out" >&2

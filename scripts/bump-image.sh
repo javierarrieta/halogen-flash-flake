@@ -28,7 +28,6 @@
 #   current_weights  summary of every tracked profile's pinned revision
 #   new_weights      summary of changed profiles' upstream HEAD shas
 #   weights_details  markdown bullet list describing every tracked profile
-#   hf_modified      upstream weights lastModified timestamp (last profile probed)
 #   image_changed    "true" if the image reference needs patching
 #   weights_changed  "true" if any tracked profile's revision needs patching
 #   weights_content  "same" | "different" | "unknown": did the bytes the engine
@@ -50,7 +49,7 @@
 #   IMAGE, UPSTREAM_REPO, WEIGHTS_REPO, WEIGHTS_REPOS, MODULE, PROFILES_FILE,
 #   BODY_FILE, TARGET
 #   WEIGHTS_REPOS  whitespace-separated list of HuggingFace repos to track
-#                  (default: every built-in profile repo below)
+#                  (default: every profile repo found in PROFILES_FILE)
 #   WEIGHTS_REPO   single-repo override (kept for manual runs/tests)
 #   TARGET  pin to a specific tag instead of the newest on GHCR (used by
 #           `workflow_dispatch`); must exist in the registry's tag list.
