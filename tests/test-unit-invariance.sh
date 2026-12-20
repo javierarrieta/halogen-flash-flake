@@ -454,29 +454,45 @@ fi
 
 # 12. modelsBaseDir is required for an enabled service: omitting it must be
 #     rejected by the module's own assertion.
-MISSING="$(nix-instantiate --eval --raw --expr 'import ./tests/profile-render.nix { modelProfile = "qwen38-flash-next"; modelsBaseDir = null; }' 2>&1 || true)"
+err_tmp="$(mktemp)"
+MISSING="$(nix-instantiate --eval --raw --expr 'import ./tests/profile-render.nix { modelProfile = "qwen38-flash-next"; modelsBaseDir = null; }' 2>"$err_tmp" || true)"
+missing_err="$(cat "$err_tmp")"
+rm -f "$err_tmp"
 if printf '%s\n' "$MISSING" | grep -qx 'ASSERTIONS_OK=false'; then
   ok "modelsBaseDir is required when enabled"
 else
-  fail "modelsBaseDir should be required when omitted: $MISSING"
+  fail "modelsBaseDir should be required when omitted: $MISSING $missing_err"
 fi
 
-# 13. A disabled module must evaluate without modelsBaseDir: assertions are
-#     needed only when the service is enabled.
+# 13. A disabled module must evaluate without modelsBaseDir and without a false
+#     halogenFlash assertion: assertions are needed only when the service is
+#     enabled.
+err_tmp="$(mktemp)"
 DISABLED="$(nix-instantiate --eval --raw --expr '
   let
+    lib = import (toString <nixpkgs> + "/lib");
     ev = import (toString <nixpkgs> + "/nixos/lib/eval-config.nix") {
       system = "x86_64-linux";
       modules = [ ./nixos/module.nix { services.halogenFlash.enable = false; } ];
     };
+    failedModuleAssertions = builtins.filter (a:
+      !a.assertion
+      && builtins.isString a.message
+      && lib.hasPrefix "services.halogenFlash" a.message
+    ) ev.config.assertions;
   in builtins.deepSeq (map (a: a.assertion) ev.config.assertions) (
-    if ev.config.services.halogenFlash.enable then "unexpectedly-enabled" else "evaluated"
+    if ev.config.services.halogenFlash.enable then "unexpectedly-enabled"
+    else if failedModuleAssertions != [] then
+      "failed-assertions: " + builtins.concatStringsSep "; " (map (a: a.message) failedModuleAssertions)
+    else "evaluated"
   )
-' 2>&1 || true)"
+' 2>"$err_tmp" || true)"
+disabled_err="$(cat "$err_tmp")"
+rm -f "$err_tmp"
 if printf '%s\n' "$DISABLED" | grep -qx 'evaluated'; then
   ok "disabled module evaluates without modelsBaseDir"
 else
-  fail "disabled module failed to evaluate without modelsBaseDir: $DISABLED"
+  fail "disabled module failed to evaluate cleanly without modelsBaseDir: $DISABLED $disabled_err"
 fi
 
 exit "$status"

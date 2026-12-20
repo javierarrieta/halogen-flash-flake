@@ -16,7 +16,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path("scripts").resolve()))
 from bump_profiles import (
+    dump_profiles,
     find_profile_by_repo,
+    load_profiles,
     patch_exclude,
     patch_revision,
     read_exclude,
@@ -40,6 +42,14 @@ with tempfile.TemporaryDirectory() as td:
     original = json.loads(original_text)
     tracked_name, tracked = find_profile_by_repo(original, TRACKED_REPO)
     other_before = json.dumps(original[OTHER_PROFILE], sort_keys=True)
+
+    roundtrip = Path(td) / "profiles-roundtrip.json"
+    shutil.copyfile("nixos/profiles.json", roundtrip)
+    dump_profiles(roundtrip, load_profiles(roundtrip))
+    check(
+        "dump_profiles reproduces committed nixos/profiles.json byte-for-byte",
+        roundtrip.read_bytes() == Path("nixos/profiles.json").read_bytes(),
+    )
 
     check(
         "find locates the tracked profile by repo, not profile name",
@@ -187,6 +197,7 @@ chmod +x "$tmp/bin/curl"
 cp nixos/module.nix "$tmp/module.nix"
 cp nixos/module.nix "$tmp/module.before"
 cp nixos/profiles.json "$tmp/profiles.json"
+cp nixos/profiles.json "$tmp/profiles.before"
 other_rev_before="$(python3 - "$tmp/profiles.json" <<'PY'
 import json
 import sys
@@ -261,5 +272,13 @@ if cmp -s nixos/module.nix "$tmp/module.before"; then
 else
   echo "FAIL: bump fixture rewrote real nixos/module.nix" >&2
   diff -u "$tmp/module.before" nixos/module.nix >&2 || true
+  exit 1
+fi
+
+if cmp -s nixos/profiles.json "$tmp/profiles.before"; then
+  echo "ok: real nixos/profiles.json untouched by bump fixture"
+else
+  echo "FAIL: bump fixture rewrote real nixos/profiles.json" >&2
+  diff -u "$tmp/profiles.before" nixos/profiles.json >&2 || true
   exit 1
 fi

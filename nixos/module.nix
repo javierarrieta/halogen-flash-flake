@@ -32,15 +32,18 @@
 # it was created from, so flipping the symlink never disturbs a running
 # container — the old tree stays valid for it until it is restarted.
 #
-# The fetch is NOT part of the deploy. The switch writes the desired
-# profile/revision intent to /etc/halogen-flash/target-revision and returns;
-# `halogen-flash-weights.path` watches that file and starts the sync unit when
-# its contents change. For that
-# to hold, the sync unit's generated text must be byte-identical across
-# revisions: switch-to-configuration restarts any unit whose text changed, so
-# interpolating the revision into the description or the ExecStart script would
-# restart the fetch unit on every bump and hold the server behind it. The
-# revision is read from the intent file at run time instead.
+# For revision bumps the fetch is NOT part of the deploy. The switch writes the
+# desired profile/revision intent to /etc/halogen-flash/target-revision and
+# returns; `halogen-flash-weights.path` watches that file and starts the sync
+# unit when its contents change. For that to hold, the sync unit's generated
+# text must be byte-identical across revisions: switch-to-configuration restarts
+# any unit whose text changed, so interpolating the revision into the
+# description or the ExecStart script would restart the fetch unit on every bump
+# and hold the server behind it. The revision is read from the intent file at
+# run time instead. Switching `modelProfile` changes the profile-derived paths
+# and defaults baked into the sync unit, so the first switch to a profile can
+# run that profile's initial fetch during activation; subsequent revision bumps
+# within the profile remain non-blocking.
 #
 # Two things follow from that and must not be "helpfully" reverted:
 #   * the sync unit's `description` is a fixed string;
@@ -152,11 +155,11 @@ let
   weightsSyncScript = pkgs.writeShellScript "halogen-weights-sync" ''
     set -eu
 
-    baseDir=${modelsBaseDir}
-    modelsDir=${modelsDir}
-    versionsDir=${versionsDir}
-    currentLink=${currentLink}
-    repo=${cfg.download.repo}
+    baseDir=${lib.escapeShellArg modelsBaseDir}
+    modelsDir=${lib.escapeShellArg modelsDir}
+    versionsDir=${lib.escapeShellArg versionsDir}
+    currentLink=${lib.escapeShellArg currentLink}
+    repo=${lib.escapeShellArg cfg.download.repo}
     targetRevisionFile=/etc/halogen-flash/target-revision
     hf=${pkgs.python3Packages.huggingface-hub}/bin/hf
     systemctl=${pkgs.systemd}/bin/systemctl
@@ -177,6 +180,13 @@ let
         printf 'halogen_weights_state{state="%s"} 1\n' "$1"
       } > "$textfileDir/halogen-weights.prom.tmp.$$"
       mv "$textfileDir/halogen-weights.prom.tmp.$$" "$textfileDir/halogen-weights.prom"
+    }
+
+    # Emit one shell-safe single-quoted word for the operator commands below.
+    shellQuote() {
+      local s="$1" q="'"
+      s="''${s//"$q"/"$q\\$q$q"}"
+      printf "'%s'" "$s"
     }
 
     # Installed before anything can fail, so a failure that happens before the
@@ -246,10 +256,14 @@ let
       # below). A base/versions directory is legacy unless it is this profile's
       # own directory (profile named `versions`).
       [ -L "$baseDir/current" ] && return 0
-      if [ "$baseDir/versions" != "$modelsDir" ] && [ -d "$baseDir/versions" ]; then
+      if [ "$baseDir/versions" != "$modelsDir" ] \
+        && [ -d "$baseDir/versions" ] \
+        && [ -n "$(ls -A "$baseDir/versions" 2>/dev/null)" ]; then
         # A profile literally named `versions` owns $baseDir/versions with its
         # own versions/ child and current symlink; that is another profile's
-        # private tree, not the legacy base-level layout.
+        # private tree, not the legacy base-level layout. An empty directory is
+        # neither (e.g. tmpfiles' modelsDir for that profile, or an old aborted
+        # mkdir), so do not refuse on it.
         if [ ! -L "$baseDir/versions/current" ] && [ ! -d "$baseDir/versions/versions" ]; then
           return 0
         fi
@@ -266,7 +280,8 @@ let
     if [ ! -L "$currentLink" ]; then
       if [ -n "$baseDir" ] && {
         { [ "$modelsDir" = "$baseDir/current" ] && [ -L "$baseDir/current" ]; } ||
-        { [ "$modelsDir" = "$baseDir/versions" ] && [ -d "$baseDir/versions" ] && [ -n "$(ls -A "$baseDir/versions" 2>/dev/null)" ]; };
+        { [ "$modelsDir" = "$baseDir/versions" ] && [ -d "$baseDir/versions" ] && [ -n "$(ls -A "$baseDir/versions" 2>/dev/null)" ]; } ||
+        { [ "$modelsDir" = "$baseDir/tokenizer" ] && hasFlatWeights "$baseDir"; };
       }; then
         refuseProfileCollision
       fi
@@ -277,17 +292,26 @@ let
         legacyFlatDir="$baseDir"
       fi
       if [ -n "$legacyFlatDir" ]; then
+        targetQ="$(shellQuote "$targetDir")"
+        flatQ="$(shellQuote "$legacyFlatDir")"
+        flatTokQ="$(shellQuote "$legacyFlatDir/tokenizer")"
+        flatCacheQ="$(shellQuote "$legacyFlatDir/.cache")"
+        flatCacheDotQ="$(shellQuote "$legacyFlatDir/.cache/.")"
+        modelsQ="$(shellQuote "$modelsDir")"
+        modelsCacheQ="$(shellQuote "$modelsDir/.cache")"
+        modelsCacheSlashQ="$(shellQuote "$modelsDir/.cache/")"
+        currentQ="$(shellQuote "$currentLink")"
         echo "halogen-weights: legacy flat weights in $legacyFlatDir and no 'current' symlink." >&2
         echo "halogen-weights: refusing to fetch a duplicate weights copy. Pick one:" >&2
         echo "  a) if those files ARE revision $revision:" >&2
         echo "       systemctl stop ${
           lib.concatMapStringsSep " " (u: u + ".service") roleUnitNames
         }" >&2
-        echo "       mkdir -p '$targetDir'" >&2
-        echo "       mv '$legacyFlatDir'/*.hgn '$targetDir'/" >&2
-        echo "       [ ! -d '$legacyFlatDir/tokenizer' ] || mv '$legacyFlatDir/tokenizer' '$targetDir'/" >&2
-        echo "       if [ -d '$legacyFlatDir/.cache' ] && [ '$legacyFlatDir' != '$modelsDir' ]; then mkdir -p '$modelsDir/.cache'; cp -a '$legacyFlatDir/.cache/.' '$modelsDir/.cache/' && rm -rf '$legacyFlatDir/.cache'; fi" >&2
-        echo "       ln -sfn '$targetDir' '$currentLink'" >&2
+        echo "       mkdir -p $targetQ" >&2
+        echo "       mv $flatQ/*.hgn $targetQ/" >&2
+        echo "       [ ! -d $flatTokQ ] || mv $flatTokQ $targetQ/" >&2
+        echo "       if [ -d $flatCacheQ ] && [ $flatQ != $modelsQ ]; then mkdir -p $modelsCacheQ; cp -a $flatCacheDotQ $modelsCacheSlashQ && rm -rf $flatCacheQ; fi" >&2
+        echo "       ln -sfn $targetQ $currentQ" >&2
         echo "     then re-run this unit; the moved tree is used as revision $revision." >&2
         echo "  b) or delete them and let this unit fetch a fresh copy." >&2
         exit 1
@@ -297,6 +321,15 @@ let
         if [ "$modelsDir" = "$baseDir/versions" ] || [ "$modelsDir" = "$baseDir/current" ]; then
           refuseProfileCollision
         fi
+        baseVersionsQ="$(shellQuote "$baseDir/versions")"
+        modelsVersionsQ="$(shellQuote "$modelsDir/versions")"
+        baseCacheQ="$(shellQuote "$baseDir/.cache")"
+        baseCacheDotQ="$(shellQuote "$baseDir/.cache/.")"
+        modelsCacheQ="$(shellQuote "$modelsDir/.cache")"
+        modelsCacheSlashQ="$(shellQuote "$modelsDir/.cache/")"
+        revisionPlaceholderQ="$(shellQuote "$modelsDir/versions/<revision>")"
+        targetCurrentQ="$(shellQuote "$modelsDir/current")"
+        oldCurrentQ="$(shellQuote "$baseDir/current")"
         echo "halogen-weights: legacy versioned weights found directly under $baseDir (current/versions) and no 'current' symlink at $currentLink." >&2
         echo "halogen-weights: profiles now use private weight trees; refusing to fetch a duplicate weights copy." >&2
         echo "halogen-weights: move the existing tree under '$modelsDir', then re-run this unit:" >&2
@@ -304,12 +337,12 @@ let
         echo "       systemctl stop ${
           lib.concatMapStringsSep " " (u: u + ".service") roleUnitNames
         }" >&2
-        echo "       mkdir -p '$modelsDir/versions'" >&2
-        echo "       [ ! -d '$baseDir/versions' ] || mv '$baseDir/versions'/* '$modelsDir/versions'/" >&2
-        echo "       rmdir '$baseDir/versions' 2>/dev/null || true" >&2
-        echo "       if [ -d '$baseDir/.cache' ]; then mkdir -p '$modelsDir/.cache'; cp -a '$baseDir/.cache/.' '$modelsDir/.cache/' && rm -rf '$baseDir/.cache'; fi" >&2
-        echo "       ln -sfn '$modelsDir/versions/<revision>' '$modelsDir/current'" >&2
-        echo "       rm -f '$baseDir/current'" >&2
+        echo "       mkdir -p $modelsVersionsQ" >&2
+        echo "       [ ! -d $baseVersionsQ ] || mv $baseVersionsQ/* $modelsVersionsQ/" >&2
+        echo "       rmdir $baseVersionsQ 2>/dev/null || true" >&2
+        echo "       if [ -d $baseCacheQ ]; then mkdir -p $modelsCacheQ; cp -a $baseCacheDotQ $modelsCacheSlashQ && rm -rf $baseCacheQ; fi" >&2
+        echo "       ln -sfn $revisionPlaceholderQ $targetCurrentQ" >&2
+        echo "       rm -f $oldCurrentQ" >&2
         echo "     (<revision> is the basename of the old '$baseDir/current' target if that symlink exists, otherwise the existing version directory matching the declared revision $revision)" >&2
         echo "  b) or move/delete the old tree and let this unit fetch a fresh copy." >&2
         exit 1
@@ -335,14 +368,13 @@ let
 
     markerFile="$targetDir/.halogen-weights-complete"
     expectedMarker="rev=$revision|excl=$exclusionsStr"
+    alreadyComplete="false"
     if [ -d "$targetDir" ]; then
       if [ -f "$markerFile" ]; then
         read -r firstLine < "$markerFile"
         if [ "$firstLine" = "$expectedMarker" ]; then
-          echo "halogen-weights: $targetDir complete (rev=$revision, excl=$exclusionsStr), nothing to do"
-          trap - EXIT
-          write_metric complete
-          exit 0
+          echo "halogen-weights: $targetDir complete (rev=$revision, excl=$exclusionsStr); linking and restarting"
+          alreadyComplete="true"
         else
           echo "halogen-weights: $targetDir exists but exclusions/revision changed; will fetch (resumes from existing files)"
         fi
@@ -353,22 +385,22 @@ let
         # previously absent can be added now without deleting anything.
         echo "halogen-weights: $targetDir present without marker; adopting as complete (rev=$revision)"
         echo "$expectedMarker" > "$markerFile"
-        trap - EXIT
-        write_metric complete
-        exit 0
+        alreadyComplete="true"
       fi
     fi
 
-    write_metric fetching
-    echo "halogen-weights: fetching $repo @ $revision into $targetDir"
-    "$hf" download "$repo" --revision "$revision" --local-dir "$targetDir" "''${excludeFlags[@]}"
+    if [ "$alreadyComplete" = "false" ]; then
+      write_metric fetching
+      echo "halogen-weights: fetching $repo @ $revision into $targetDir"
+      "$hf" download "$repo" --revision "$revision" --local-dir "$targetDir" "''${excludeFlags[@]}"
 
-    # Write the completion marker immediately after the fetch succeeds,
-    # before the symlink flip. This means a failed/superseded fetch (e.g.
-    # disk full, interrupted download with partial dir) never writes the
-    # marker, so the next run sees the partial and resumes (re-fetches the
-    # missing pieces) rather than trusting an incomplete tree.
-    echo "$expectedMarker" > "$markerFile"
+      # Write the completion marker immediately after the fetch succeeds,
+      # before the symlink flip. This means a failed/superseded fetch (e.g.
+      # disk full, interrupted download with partial dir) never writes the
+      # marker, so the next run sees the partial and resumes (re-fetches the
+      # missing pieces) rather than trusting an incomplete tree.
+      echo "$expectedMarker" > "$markerFile"
+    fi
 
     # Atomic swap. `ln -sf` onto an existing symlink-to-a-directory follows
     # the link and creates the new one INSIDE it; rename(2) over the link
@@ -777,9 +809,11 @@ in
         The weights sync unit always runs as root regardless of this option,
         because it has to restart the server units once a new tree lands.
         Files it writes are world-readable, so the service user reads them
-        fine without owning them. That unit is started by
-        `halogen-flash-weights.path` when the declared revision changes, not by
-        the switch.
+        fine without owning them. For revision bumps that unit is started by
+        `halogen-flash-weights.path` when the declared intent changes, not by
+        the switch; switching `modelProfile` changes the sync unit's
+        profile-derived paths and may run the initial fetch during activation
+        (see `download.toVersionedDir`).
       '';
     };
 
@@ -949,15 +983,21 @@ in
               `halogen-flash-weights.path` then starts
               `halogen-flash-weights.service`, which downloads the new tree
               while the old server keeps serving, flips the symlink, and only
-              then restarts the server to load it. The deploy never waits on the
-              transfer, and the window where the server is down is the weight
-              load (minutes), not the full weight-tree transfer (hours).
+              then restarts the server to load it. For revision bumps the
+              deploy never waits on the transfer, and the window where the
+              server is down is the weight load (minutes), not the full
+              weight-tree transfer (hours). Switching `modelProfile` changes the
+              profile-derived paths and defaults baked into the sync unit, so
+              the first switch to a profile can run that profile's initial
+              fetch during activation; later revision bumps for that profile
+              stay non-blocking.
 
               Superseded versions are pruned BEFORE each fetch, so the volume
               only ever needs room for two: the live tree and the one being
               fetched. Roll back by writing the older revision to the intent
-              file (or pointing `current` at the older tree) and letting the
-              path unit act.
+              file as a `revision=<sha>` line (keeping the matching
+              `profile=<name>` line), or by pointing `current` at the older
+              tree, and let the path unit act.
 
               Set false for the original behaviour (fetch into the effective
               models directory in the role unit's ExecStartPre, which blocks
@@ -999,12 +1039,15 @@ in
 
         With `toVersionedDir = true` (default) that fetch runs in its own
         `halogen-flash-weights.service` oneshot, triggered by
-        `halogen-flash-weights.path` when the declared revision changes rather
-        than by the switch. It prunes superseded versions first, then atomically
-        flips the `current` symlink and restarts the server units. A revision
-        change is therefore a deploy that returns immediately, a background
-        download, and one short reload — and a failed download fails only the
-        weights unit, never the deploy that requested it.
+        `halogen-flash-weights.path` when the declared intent changes. It prunes
+        superseded versions first, then atomically flips the `current` symlink
+        and restarts the server units. A revision change is therefore a deploy
+        that returns immediately, a background download, and one short reload —
+        and a failed download fails only the weights unit, never the deploy that
+        requested it. Changing `modelProfile` changes the profile-derived paths
+        and defaults in the sync unit, so the first switch to a profile can run
+        that profile's initial fetch during activation; revision bumps for an
+        active profile remain non-blocking.
 
         With `toVersionedDir = false` the fetch runs in the role unit's
         ExecStartPre, so the deploy that introduces a revision change is
@@ -1111,10 +1154,12 @@ in
     (lib.mkIf (cfg.enable && cfg.mode == "all") {
       systemd.services."halogen-flash" = mkRoleUnit "all";
     })
-    # The weights sync unit. A background reconciler, not part of the deploy:
-    # it runs at boot and whenever halogen-flash-weights.path sees the declared
-    # intent change, and exits immediately when nothing changed. Its generated
-    # text must not depend on the revision -- see the description below.
+    # The weights sync unit. For revision bumps it is a background reconciler,
+    # not part of the deploy: it runs at boot and whenever
+    # halogen-flash-weights.path sees the declared intent change, and exits
+    # immediately when nothing changed. Its generated text must not depend on the
+    # revision -- see the description below. A profile switch changes the
+    # profile-derived paths/defaults in that text.
     (lib.mkIf (cfg.enable && versionedActive) {
       # The declared intent. Written on every activation; its bytes change when
       # the pinned revision or the selected profile changes, so a profile switch

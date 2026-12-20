@@ -54,14 +54,18 @@ not_grep() {
 }
 
 prepare_case() {
-  local name="$1" profile="$2" revision="$3"
-  BASE="$work/$name/base"
+  local name="$1" profile="$2" revision="$3" base_override="${4:-}"
+  if [ -n "$base_override" ]; then
+    BASE="$base_override"
+  else
+    BASE="$work/$name/base"
+  fi
   REVFILE="$work/$name/target-revision"
   SYNC="$work/scripts/$name-sync.sh"
   OUT="$work/logs/$name.out"
   ERR="$work/logs/$name.err"
   SYNC_RC=0
-  mkdir -p "$(dirname "$BASE")"
+  mkdir -p "$(dirname "$BASE")" "$(dirname "$REVFILE")"
   printf 'profile=%s\nrevision=%s\n' "$profile" "$revision" > "$REVFILE"
   if ! nix-instantiate --eval --raw \
     --expr "import ./tests/weights-sync-render.nix { profile = \"$profile\"; base = \"$BASE\"; revision = \"$revision\"; }" \
@@ -235,6 +239,73 @@ check "versions profile tree no legacy message" not_grep "legacy versioned" "$ER
 check "versions profile tree intact" test -f "$BASE/versions/versions/oldrev/model.hgn"
 check "versions profile current intact" test "$(readlink "$BASE/versions/current")" = "$BASE/versions/versions/oldrev"
 check "new profile fetched independently" test "$(readlink "$BASE/qwen38-flash-next/current")" = "$BASE/qwen38-flash-next/versions/revtest"
+
+# 11. An empty $baseDir/versions (tmpfiles' modelsDir for a versions profile,
+#     or a leftover aborted mkdir) is not the legacy base-level tree.
+prepare_case emptyversions qwen38-flash-next revtest
+mkdir -p "$BASE/versions"
+run_sync
+check "empty base versions exits 0" test "$SYNC_RC" -eq 0
+check "empty base versions no legacy refusal" not_grep "legacy versioned" "$ERR"
+check "empty base versions creates current" test "$(readlink "$BASE/qwen38-flash-next/current")" = "$BASE/qwen38-flash-next/versions/revtest"
+
+# 12. A profile named tokenizer must not print a recipe that moves the legacy
+#     tokenizer directory into itself when flat weights sit at the base level.
+prepare_case tokencollide tokenizer revtest
+mkdir -p "$BASE/tokenizer"
+printf 'tok\n' > "$BASE/tokenizer/tokenizer.json"
+printf 'weights\n' > "$BASE/old.hgn"
+run_sync
+check "tokenizer profile flat legacy refuses" test "$SYNC_RC" -eq 1
+check "tokenizer profile collision explains" grep -qF "collides with the legacy base-level weights layout" "$ERR"
+check "tokenizer profile tree intact" test -f "$BASE/tokenizer/tokenizer.json"
+
+# 13. A markerless target tree with no current link must be linked (and
+#     restarted), not reported complete while leaving current absent.
+prepare_case markerless qwen38-flash-next revtest
+mkdir -p "$BASE/qwen38-flash-next/versions/revtest"
+printf 'weights\n' > "$BASE/qwen38-flash-next/versions/revtest/model.hgn"
+run_sync
+check "markerless tree exits 0" test "$SYNC_RC" -eq 0
+check "markerless tree writes marker" test -f "$BASE/qwen38-flash-next/versions/revtest/.halogen-weights-complete"
+check "markerless tree creates current" test "$(readlink "$BASE/qwen38-flash-next/current")" = "$BASE/qwen38-flash-next/versions/revtest"
+
+# 14. A target tree whose marker already matches must still create/flip
+#     current if it is missing.
+prepare_case markerflip fixture revtest
+mkdir -p "$BASE/fixture/versions/revtest"
+printf 'rev=revtest|excl=\n' > "$BASE/fixture/versions/revtest/.halogen-weights-complete"
+run_sync
+check "matching marker missing current exits 0" test "$SYNC_RC" -eq 0
+check "matching marker creates current" test "$(readlink "$BASE/fixture/current")" = "$BASE/fixture/versions/revtest"
+
+# 15. Paths with spaces are shell-escaped in the generated script and in the
+#     printed remediation commands.
+prepare_case spaced qwen38-flash-next revtest "$work/space base/base"
+run_sync
+check "spaced base exits 0" test "$SYNC_RC" -eq 0
+check "spaced base creates current" test "$(readlink "$BASE/qwen38-flash-next/current")" = "$BASE/qwen38-flash-next/versions/revtest"
+
+prepare_case spacedflat qwen38-flash-next revtest "$work/space flat/base"
+mkdir -p "$BASE"
+printf 'weights\n' > "$BASE/old.hgn"
+run_sync
+check "spaced legacy flat refuses" test "$SYNC_RC" -eq 1
+check "spaced legacy flat quotes recipe paths" grep -qF "mkdir -p '$BASE/qwen38-flash-next/versions/revtest'" "$ERR"
+
+# 16. A base path containing a single quote prints a syntactically valid recipe.
+prepare_case quotedflat qwen38-flash-next revtest "$work/it's base/base"
+mkdir -p "$BASE"
+printf 'weights\n' > "$BASE/old.hgn"
+run_sync
+check "quoted legacy flat refuses" test "$SYNC_RC" -eq 1
+recipe_line="$(grep -F "mkdir -p" "$ERR" | head -n1 || true)"
+if [ -n "$recipe_line" ] && printf '%s\n' "$recipe_line" | bash -n; then
+  echo "ok: quoted legacy flat recipe is valid shell"
+  passes=$((passes + 1))
+else
+  fail_msg "quoted legacy flat recipe missing or invalid: $recipe_line"
+fi
 
 echo "weights guard: pass=$passes fail=$failures"
 [ "$failures" -eq 0 ]

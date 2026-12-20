@@ -39,7 +39,7 @@ services.halogenFlash = {
 };
 ```
 
-Then `nixos-rebuild switch`. The **first start of a profile takes hours** (Qwen3.8 ~118 GiB, Qwen4 ~41 GiB, resumable); the OpenAI-compatible endpoint is at `http://<host>:8731/v1`, `/health` reports both versions and supported features. Changing `modelProfile` switches the unit to the selected model profile; the flake builds the effective directory as `<modelsBaseDir>/<modelProfile>`, so each profile keeps its own weight tree automatically.
+Then `nixos-rebuild switch`. The **first start of a profile takes hours** (Qwen3.8 ~118 GiB, Qwen4 ~41 GiB, resumable); the OpenAI-compatible endpoint is at `http://<host>:8731/v1`, `/health` reports both versions and supported features. Changing `modelProfile` switches the unit to the selected model profile; the flake builds the effective directory as `<modelsBaseDir>/<modelProfile>`, so each profile keeps its own weight tree automatically. Switching a profile changes the profile-derived paths and defaults baked into the sync unit, so the first switch to a profile may run that profile's initial fetch during activation; revision bumps within an active profile remain background/non-blocking.
 
 ### Migrating from `modelsDir`
 
