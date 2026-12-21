@@ -1027,7 +1027,7 @@ in
 
     image = lib.mkOption {
       type = lib.types.str;
-      default = "ghcr.io/peonist-ai/halogen-flash-server:0.23.6@sha256:983091a58b0f25682ee8d2cea63addfdd5469c5c0dba62723a108a51a0a1bd54";
+      default = "ghcr.io/peonist-ai/halogen-flash-server:0.23.11@sha256:51ed7f47a4fa630d5f6ac5b196d3ea1a3c19a198ea8616fa06e2ef21535de3ba";
       description = ''
         Full container-image reference for the release build. The role units run
         one reference on purpose (with `pull.enable`, the constant local tag
