@@ -12,7 +12,7 @@
   "qwen4-35b-a3b-ht4": {
     "label": "Qwen4-35B-A3B-HT4",
     "repo": "peonist-ai/halogen-qwen4-35b-a3b-ht4",
-    "revision": "fd1c9c83f45e645564ea18b8c151ad33f199d89d",
+    "revision": "a5a9a9e37dae6cfce6ac2b78a1081c098e24105f",
     "exclude": [],
     "environment": {}
   }
