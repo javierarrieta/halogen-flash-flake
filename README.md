@@ -14,10 +14,10 @@ Built-in model profiles live in `nixos/profiles.json` (the daily image/weights b
 Design goals (deliberately conservative):
 
 - **One image tag, always** — engine and API never drift apart (an older API in front of a newer engine silently mis-routes requests; upstream issue #26).
-- **The container never dials out.** Weights come from `hf download` on the host (`ExecStartPre`, idempotent + resumable) or from a pre-provisioned directory; the models volume is mounted read-only.
+- **The NixOS module's container never dials out.** Weights come from `hf download` on the host (`ExecStartPre`, idempotent + resumable) or from a pre-provisioned directory; the models volume is mounted read-only. This describes only the NixOS module, not the launcher or Home Manager: `nix run` uses the upstream container's `HALOGEN_DOWNLOAD` first-start fetch and therefore needs a writable models mount when downloading is enabled.
 - **Upstream's container contract, verbatim** — `/dev/kfd` + `/dev/dri`, `--group-add keep-groups`, `--ipc=host`, `--ulimit memlock=-1:-1`. Keep in sync with their `docker-compose.yml` when they change it.
 
-## Usage
+## NixOS usage
 
 Add the flake as an input to your NixOS host config:
 
@@ -165,3 +165,84 @@ Caveats:
 - **GTT memory is host-wide.** On Strix Halo the iGPU and CPU share one pool (~128 GiB). This server needs most of that for the active checkpoint, so it is mutually exclusive with anything else living in GTT (e.g. a multi-model `llama-cpp-server` preset) — run one or the other at a time. Only one Halogen model profile is instantiated, so port 8731 and GTT are never shared between profiles.
 - There is no systemd-level health gating; if the engine wedges (`podman ps`, `/health`), restart the unit. Upstream ships an in-container `halogen-healthcheck` that only their compose topology uses.
 - Podman storage depends on `user`: the root system store (default, matching upstream's docker-compose), or the unit user's own rootless store under `podmanHome` — unrelated to any other user/rootless podman setup on the same host.
+
+## Launcher (`nix run`)
+
+On `x86_64-linux`, run the pinned upstream image in the foreground:
+
+```bash
+nix run .#halogen-flash-server
+```
+
+The launcher runs in the foreground through `exec podman run --rm --replace`, uses the container name `halogen-flash-run`, and uses host networking. Remaining command-line arguments are appended to `podman run` as extra options.
+
+Defaults:
+
+- image: the module's shared pinned digest reference (defined in `lib/options.nix`);
+- model profile: `qwen38-flash-next`;
+- models directory: `${XDG_DATA_HOME:-$HOME/.local/share}/halogen-flash/<selected-profile>/models`;
+- OpenAI-compatible API port: `8731`, passed to the container as `HALOGEN_API_PORT`;
+- upstream engine port: `8730` (upstream's `HALOGEN_PORT` default).
+
+All five runtime overrides are:
+
+| variable | effect |
+|---|---|
+| `HALOGEN_IMAGE` | override the pinned image reference |
+| `HALOGEN_MODELS_DIR` | override the profile-scoped models directory |
+| `HALOGEN_PORT` | override the launcher's API port and pass it as the container's `HALOGEN_API_PORT`; this does not set upstream's engine `HALOGEN_PORT` |
+| `HALOGEN_DOWNLOAD` | override the selected profile's Hugging Face repo; set it empty to disable the in-container download and mount the models directory read-only |
+| `HALOGEN_MODEL_PROFILE` | select the built-in profile defaults, including the default download repo |
+
+The launcher does not forward an engine-port variable. To move the upstream engine port, pass extra arguments such as `-e HALOGEN_PORT=...`.
+
+By default, the selected profile's Hugging Face repo is passed as `HALOGEN_DOWNLOAD`. `nix run` uses the upstream container's first-start fetch, so downloading requires a writable models mount at `/models`; the tokenizer mount remains read-only. Disabling `HALOGEN_DOWNLOAD` makes the models mount read-only. `HALOGEN_DOWNLOAD` accepts a repo id, not a revision or exclusion set, so the launcher does not honor a profile's pinned `revision` or `exclude` fields and does not provide the NixOS/Home Manager versioned-sync behavior.
+
+The container contract includes `--ulimit memlock=-1:-1`. The shell running `nix run` must have a hard `RLIMIT_MEMLOCK` limit of unlimited, and the launcher inherits the shell's hard limit.
+
+## Home Manager
+
+Import either `homeModules.default` or `homeModules.halogenFlash` (they are equivalent):
+
+```nix
+# flake.nix / home-manager configuration
+{
+  imports = [
+    halogen-flash.homeModules.default
+    # Use halogen-flash.homeModules.halogenFlash instead if preferred.
+  ];
+
+  services.halogenFlash = {
+    enable = true;
+    modelProfile = "qwen38-flash-next";
+    modelsBaseDir = "/home/alice/.local/share/halogen-flash";
+    download.enable = true;
+    pull.enable = true;
+  };
+}
+```
+
+`modelsBaseDir` must be a non-empty absolute path when the service is enabled; the effective models directory is `<modelsBaseDir>/<modelProfile>`. The module runs rootless Podman as the Home Manager user with `systemd --user` units.
+
+Generated units depend on the configuration:
+
+- role service `halogen-flash.service` in `all` mode, or `halogen-flash-engine.service` and `halogen-flash-api.service` in `split` mode;
+- `halogen-flash-weights.path` and `halogen-flash-weights.service` when `download.enable` and `download.toVersionedDir` are enabled;
+- `halogen-flash-image.path`, `halogen-flash-pull.timer`, and `halogen-flash-pull.service` when `pull.enable` is enabled.
+
+Home Manager cannot configure these host-level prerequisites:
+
+- the user needs `video`/`render` access for `/dev/kfd` and `/dev/dri`;
+- rootless podman needs subuid/subgid configuration;
+- rootless podman also needs working setuid `newuidmap`/`newgidmap` helpers
+  discoverable by the user service; because Home Manager does not install
+  security wrappers, the host must provide them (for example via host
+  `virtualisation.podman`, `programs.shadow`, or host `security.wrappers`);
+- the host must make the hard `RLIMIT_MEMLOCK` unlimited for the user
+  manager/session: `--ulimit memlock=-1:-1` needs to raise the hard limit, and
+  rootless user units cannot do that themselves; the same prerequisite applies
+  to `nix run`, which inherits the shell's hard limit;
+- linger is recommended so the user manager keeps running after logout;
+- the host firewall must allow the configured port (`port`, passed as
+  `HALOGEN_API_PORT`) if remote access is wanted, since Home Manager cannot
+  open it.

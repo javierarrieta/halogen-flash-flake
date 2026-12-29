@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Bump the pinned halogen-flash-server image and tracked weights revision.
 #
-# Neither is a flake input: the `image` option default lives in nixos/module.nix
+# Neither is a flake input: the `image` option default lives in lib/options.nix
 # and the tracked weights pin lives in nixos/profiles.json for the ~118 GiB
 # HuggingFace checkpoint. So no Nix-aware bot (Dependabot's nix ecosystem
 # included -- it only rewrites flake.lock / input URLs) can see them. This
@@ -9,7 +9,7 @@
 #
 #   1. resolve the newest semver tag published on GHCR (anonymous pull token)
 #   2. read the upstream HEAD sha of the weights repo on HuggingFace
-#   3. compare BOTH against what nixos/module.nix pins, independently
+#   3. compare BOTH against what lib/options.nix pins, independently
 #   4. patch whichever moved and write a PR body carrying the upstream
 #      contract diff, so a human can review before merging
 #
@@ -33,7 +33,7 @@
 #   weights_content  "same" | "different" | "unknown": did the bytes the engine
 #                        reads actually move between the two revisions
 #   weights_noop     "true" if a revision moved but no downloaded byte did
-#   changed          "true" if either does (module.nix or profiles.json was patched)
+#   changed          "true" if either does (lib/options.nix or profiles.json was patched)
 #   reason           "bump" | "tag-moved" | "none" (image-side only)
 #   exclude_changed  "true" if any tracked profile's exclude list was re-patched
 #   download_gib     projected download (GiB), summed across changed profiles
@@ -61,7 +61,7 @@ set -euo pipefail
 
 IMAGE="${IMAGE:-ghcr.io/peonist-ai/halogen-flash-server}"
 UPSTREAM_REPO="${UPSTREAM_REPO:-peonist-ai/halogen-flash-server}"
-MODULE="${MODULE:-nixos/module.nix}"
+MODULE="${MODULE:-lib/options.nix}"
 PROFILES_FILE="${PROFILES_FILE:-nixos/profiles.json}"
 BODY_FILE="${BODY_FILE:-${RUNNER_TEMP:-/tmp}/halogen-bump-body.md}"
 TARGET="${TARGET:-}"
@@ -887,7 +887,7 @@ out_block weights_details "$(build_weights_details)"
     echo "### Image"
     echo
     echo "This is a \`${cur}\` -> \`${new}\` jump. The runtime flags in"
-    echo "\`nixos/module.nix\` encode the upstream container contract as of 0.6.x"
+    echo "\`lib/container.nix\` encode the upstream container contract as of 0.6.x"
     echo "(seccomp escape, device passthrough, \`--ipc=host\`, memlock, the tokenizer"
     echo "mount, and which port is published). Check the diff below for changes to any"
     echo "of those, and update the module in the same PR if they moved."
