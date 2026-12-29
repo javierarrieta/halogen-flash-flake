@@ -5,7 +5,49 @@ rec {
   imageDefault = "ghcr.io/peonist-ai/halogen-flash-server:0.23.12@sha256:e5ed3f95d1ce493d781e028fb04af706e2f13f1c2a73291efc854c4c29d0b36f";
 
   options =
-    { lib, activeProfile, builtInProfiles, defaultModelProfile, metricsTextfileDir }:
+    {
+      lib,
+      activeProfile,
+      builtInProfiles,
+      defaultModelProfile,
+      metricsTextfileDir,
+      platform ? "nixos",
+    }:
+    let
+      isNixOS = platform == "nixos";
+      desiredImageFile =
+        if isNixOS then "/etc/halogen-flash/desired-image" else "~/.config/halogen-flash/desired-image";
+      targetRevisionFile =
+        if isNixOS then "/etc/halogen-flash/target-revision" else "~/.config/halogen-flash/target-revision";
+      stateDir =
+        if isNixOS then "/var/lib/halogen-flash" else "~/.local/state/halogen-flash";
+      activationName = if isNixOS then "switch-to-configuration" else "Home Manager activation";
+      activationSubject = if isNixOS then "The switch" else "Home Manager activation";
+      imagePullAs =
+        if isNixOS then "`podman pull` it as `user`" else "`podman pull` it as the Home Manager user";
+      pullIntro =
+        if isNixOS then ''
+          When enabled, `halogen-flash-pull.service` pulls `image` as `user` —
+          which matters for rootless setups, where a root `podman pull` would
+          land in the wrong store.''
+        else ''
+          When enabled, `halogen-flash-pull.service` pulls `image` with rootless
+          podman as the Home Manager user.'';
+      pullRunAs =
+        if isNixOS then ''
+          The pull unit runs as root to issue that restart and drops to `user` for podman.''
+        else ''
+          The pull unit runs as the Home Manager user and restarts the user role units
+          directly.'';
+      failureRationale =
+        if isNixOS then ''
+          This is deliberate: switch-to-configuration counts any failed job or
+          failed/auto-restart unit as exit 4, so a failed pull unit would fail the
+          deploy that merely rewrote the intent.''
+        else ''
+          This is deliberate: the unit stays non-fatal and the timer owns retries,
+          so a registry outage cannot fail a Home Manager activation.'';
+    in
     {
       options.services.halogenFlash = {
         enable = lib.mkEnableOption "halogen-flash-server, the ROCm inference server for Qwen models on AMD Strix Halo";
@@ -129,10 +171,10 @@ rec {
             writes the pinned form for you.
 
             With `pull.enable`, this reference is resolved by the pull unit from
-            `/etc/halogen-flash/desired-image`; the role units run the constant
+            `${desiredImageFile}`; the role units run the constant
             local tag instead, so bumping the image does not rewrite or restart
             them. Without `pull.enable`, the image is used as-is in the role units
-            and never fetched: bump this option, `podman pull` it as `user`, then
+            and never fetched: bump this option, ${imagePullAs}, then
             restart.
           '';
         };
@@ -147,21 +189,19 @@ rec {
             enable = false;
           };
           description = ''
-            When enabled, `halogen-flash-pull.service` pulls `image` as `user` —
-            which matters for rootless setups, where a root `podman pull` would
-            land in the wrong store. The desired reference is written to
-            `/etc/halogen-flash/desired-image` on activation; the pull unit reads
+            ${pullIntro} The desired reference is written to
+            `${desiredImageFile}` on activation; the pull unit reads
             it at run time, so an image bump changes only that intent file, not the
-            unit text switch-to-configuration would restart. A path unit triggers
+            unit text ${activationName} would restart. A path unit triggers
             the pull immediately on a change and a timer retries it.
 
             The pull unit also publishes the resolved bytes under the constant
             local tag (`localhost/halogen-flash-server:pinned`) the role units run,
             and restarts them once the tag moves (or an earlier hand-off did not
             complete). An image bump therefore leaves the role units byte-identical,
-            so switch-to-configuration does not restart the server while the image
-            downloads; it starts the server once the new bytes are local. The pull
-            unit runs as root to issue that restart and drops to `user` for podman.
+            so ${activationName} does not restart the server while the image
+            downloads; it starts the server once the new bytes are local.
+            ${pullRunAs}
 
             The unit retries three times (each pull attempt bounded), and still
             succeeds if the pull fails while the exact artifact is already in local
@@ -170,9 +210,7 @@ rec {
             failed restart enqueue — exit 0 and are reported through
             `halogen_image_state` in `metricsTextfileDir` (`ok`, `pull_failed`,
             `restart_failed`, `config_failed`, `failed`), not through a failed unit.
-            This is deliberate: switch-to-configuration counts any failed job or
-            failed/auto-restart unit as exit 4, so a failed pull unit would fail the
-            deploy that merely rewrote the intent. The timer retries until the image
+            ${failureRationale} The timer retries until the image
             lands and the hand-off completes. Role units order after the pull
             (`After=`/`Wants=`, never `Requires=`), which gives a fresh host and an
             image bump the best chance of starting with the image already local;
@@ -181,7 +219,7 @@ rec {
             `Restart=on-failure` keeps retrying on a cold host until the image
             lands.
 
-            A hand-off marker at `/var/lib/halogen-flash/published-image-id` records
+            A hand-off marker at `${stateDir}/published-image-id` records
             `pending:<id>` while a restart is owed; deleting it while the tag is
             current reads as an adopted completed hand-off and issues no restart.
             `HALOGEN_STATE_DIR` and `HALOGEN_IMAGE_FILE` are internal test overrides,
@@ -290,8 +328,8 @@ rec {
                   directory.
 
                   Because the units mount `current`, a revision bump no longer
-                  changes the server units at all. The switch writes the selected
-                  profile/revision intent to /etc/halogen-flash/target-revision and
+                  changes the server units at all. ${activationSubject} writes the selected
+                  profile/revision intent to `${targetRevisionFile}` and
                   returns in seconds;
                   `halogen-flash-weights.path` then starts
                   `halogen-flash-weights.service`, which downloads the new tree

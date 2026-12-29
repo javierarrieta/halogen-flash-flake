@@ -32,6 +32,7 @@ let
   sharedOptionDefs = (sharedOptions.options {
     inherit lib activeProfile builtInProfiles defaultModelProfile;
     metricsTextfileDir = "";
+    platform = "home-manager";
   }).options.services.halogenFlash;
 
   podmanPkg = pkgs.podman;
