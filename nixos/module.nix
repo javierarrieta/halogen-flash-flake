@@ -105,29 +105,28 @@
 
 let
   cfg = config.services.halogenFlash;
+  profiles = import ../lib/profiles.nix;
 
   # Built-in model profiles are structured data so the bump tooling and the
   # module read the same source instead of grepping Nix source. Consumers can
   # add or override profiles through `services.halogenFlash.profiles`.
-  builtInProfiles = builtins.fromJSON (builtins.readFile ./profiles.json);
-  defaultModelProfile = "qwen38-flash-next";
+  builtInProfiles = profiles.load ./profiles.json;
+  defaultModelProfile = profiles.defaultModelProfile;
 
-  unknownProfileMessage = "services.halogenFlash.modelProfile: unknown profile `${cfg.modelProfile}`; available: ${lib.concatStringsSep ", " (builtins.attrNames cfg.profiles)}.";
+  p = profiles.resolve { inherit lib cfg builtInProfiles; };
 
-  allProfiles = cfg.profiles;
-  activeProfile =
-    if allProfiles ? ${cfg.modelProfile} then
-      allProfiles.${cfg.modelProfile}
-    else
-      throw unknownProfileMessage;
+  unknownProfileMessage = "services.halogenFlash.modelProfile: unknown profile `${cfg.modelProfile}`; available: ${lib.concatStringsSep ", " (builtins.attrNames allProfiles)}.";
+
+  allProfiles = p.allProfiles;
+  activeProfile = p.activeProfile;
 
   # The required base directory; the effective weights path is per profile,
   # so two profiles never share a weight tree.
-  modelsBaseDir = if cfg.modelsBaseDir == "/" then "" else cfg.modelsBaseDir;
-  modelsDir = "${modelsBaseDir}/${cfg.modelProfile}";
+  modelsBaseDir = p.modelsBaseDir;
+  modelsDir = p.modelsDir;
 
   # Profile defaults are always active; explicit host environment keys win.
-  effectiveEnvironment = activeProfile.environment // cfg.environment;
+  effectiveEnvironment = p.effectiveEnvironment;
 
   # Rootless runs need the setuid newuidmap/newgidmap: plain pkgs.podman
   # bundles crun/passt/etc. next to its binary, but the uid-mapping helpers
@@ -139,29 +138,21 @@ let
   # The versioned layout only exists when the module is the one fetching. With
   # downloads off the operator owns modelsDir outright, so mount it directly
   # and keep the pre-versioning behaviour byte-for-byte.
-  versionedActive = cfg.download.enable && cfg.download.toVersionedDir;
+  versionedActive = p.versionedActive;
 
-  versionsDir = "${modelsDir}/versions";
-  currentLink = "${modelsDir}/current";
-  targetRevision =
-    if cfg.download.revision != "" then cfg.download.revision else activeProfile.revision;
+  versionsDir = p.versionsDir;
+  currentLink = p.currentLink;
+  targetRevision = p.targetRevision;
 
   # What the container actually mounts as /models. Constant under the
   # versioned layout (that constancy is the whole point); the raw base dir
   # otherwise.
-  mountSource = if versionedActive then currentLink else modelsDir;
+  mountSource = p.mountSource;
 
   # Units that read the weights tree, and therefore have to be restarted when
   # the symlink flips. Names are spelled out rather than derived from mkRoleUnit
   # so the restart target is obvious in the generated unit.
-  roleUnitNames =
-    if cfg.mode == "all" then
-      [ "halogen-flash" ]
-    else
-      [
-        "halogen-flash-engine"
-        "halogen-flash-api"
-      ];
+  roleUnitNames = p.roleUnitNames;
 
   # Fetch the pinned revision, prune what it displaced, then move the server
   # onto it. Runs as root: it must be able to restart the server units, and
