@@ -302,3 +302,10 @@ jobs:
 
       - name: Flake check
         run: nix flake check --no-build
+
+      - name: Build and run flake checks
+        run: |
+          set -euo pipefail
+          for check in shared launcher home-module home-scripts flake-outputs; do
+            nix build ".#checks.x86_64-linux.$check"
+          done

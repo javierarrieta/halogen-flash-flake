@@ -1,0 +1,52 @@
+{ pkgs, self }:
+let
+  runTest = name: scripts:
+    pkgs.runCommand "halogen-flash-${name}-check" {
+      nativeBuildInputs = with pkgs; [
+        bash
+        coreutils
+        diffutils
+        gnugrep
+        gnused
+        jq
+        nix
+        python3
+      ];
+      NIX_PATH = "nixpkgs=${pkgs.path}";
+      # Nested nix commands need flakes and must not try to build their own
+      # derivations inside this check's sandbox.
+      NIX_CONFIG = "experimental-features = nix-command flakes\nsandbox = false";
+      # Keep the locked inputs available to the tests' impure getFlake calls.
+      FLAKE_INPUT_PATHS = "${self.inputs.nixpkgs.outPath} ${self.inputs.home-manager.outPath}";
+    } ''
+      set -euo pipefail
+      export NIX_PATH NIX_CONFIG
+
+      work="$(mktemp -d)"
+      trap 'rm -rf "$work"' EXIT
+      export HOME="$work/home"
+      mkdir -p "$HOME" "$work/tools"
+
+      # The Home Manager script test rewrites store binary paths to the paths
+      # returned by command -v. Use temporary symlinks for these two tools so
+      # that rewrite does not leave the original store paths behind.
+      for tool in grep timeout; do
+        ln -s "$(command -v "$tool")" "$work/tools/$tool"
+      done
+      export PATH="$work/tools:$PATH"
+
+      for script in ${builtins.concatStringsSep " " (map (script: "${self}/tests/${script}") scripts)}; do
+        printf 'Running %s\n' "$script"
+        bash "$script"
+      done
+
+      touch "$out"
+    '';
+in
+{
+  shared = runTest "shared" [ "test-shared-profiles.sh" "test-container-contract.sh" ];
+  launcher = runTest "launcher" [ "test-launcher.sh" ];
+  home-module = runTest "home-module" [ "test-home-module.sh" ];
+  home-scripts = runTest "home-scripts" [ "test-home-scripts.sh" ];
+  flake-outputs = runTest "flake-outputs" [ "test-flake-outputs.sh" ];
+}
