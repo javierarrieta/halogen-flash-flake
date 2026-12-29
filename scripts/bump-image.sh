@@ -887,7 +887,7 @@ out_block weights_details "$(build_weights_details)"
     echo "### Image"
     echo
     echo "This is a \`${cur}\` -> \`${new}\` jump. The runtime flags in"
-    echo "\`nixos/module.nix\` encode the upstream container contract as of 0.6.x"
+    echo "\`lib/container.nix\` encode the upstream container contract as of 0.6.x"
     echo "(seccomp escape, device passthrough, \`--ipc=host\`, memlock, the tokenizer"
     echo "mount, and which port is published). Check the diff below for changes to any"
     echo "of those, and update the module in the same PR if they moved."
