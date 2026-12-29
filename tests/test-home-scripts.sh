@@ -34,25 +34,47 @@ render() { # weights|pull -> raw script on stdout
 
 stubify() { # raw-script output-script
   local input="$1" output="$2"
-  sed -E \
+  local store_binary_re="/nix/store/[^ \"']*/bin/"
+  local grep_rc
+  if ! sed -E \
     -e "s|/nix/store/[^ \"']*/bin/hf|$work/bin/hf|g" \
     -e "s|/nix/store/[^ \"']*/bin/podman|$work/bin/podman|g" \
     -e "s|/nix/store/[^ \"']*/bin/systemctl|$work/bin/systemctl|g" \
     -e "s|/nix/store/[^ \"']*/bin/sleep|$work/bin/sleep|g" \
     -e "s|/nix/store/[^ \"']*/bin/timeout|$(command -v timeout)|g" \
     -e "s|/nix/store/[^ \"']*/bin/grep|$(command -v grep)|g" \
-    "$input" > "$output"
-  chmod +x "$output"
-  if grep -nE "/nix/store/[^ \"']*/bin/(hf|podman|systemctl|sleep|timeout|grep)" "$output" >/dev/null; then
-    fail "an absolute store binary survived stubification in $output"
-    grep -nE "/nix/store/[^ \"']*/bin/(hf|podman|systemctl|sleep|timeout|grep)" "$output" || true
+    "$input" > "$output"; then
+    fail "sed failed while stubifying $input"
+    return 1
   fi
+  if ! chmod +x "$output"; then
+    fail "could not make stubified script executable: $output"
+    return 1
+  fi
+  if grep -nE "$store_binary_re" "$output" >&2; then
+    fail "an absolute store binary survived stubification in $output"
+    return 1
+  else
+    grep_rc=$?
+    if [ "$grep_rc" -ne 1 ]; then
+      fail "could not inspect stubified script for store binaries: $output"
+      return 1
+    fi
+  fi
+  return 0
 }
 
 cat > "$work/bin/hf" <<'EOF'
 #!/usr/bin/env bash
 set -u
-printf 'hf %s\n' "$*" >> "$HF_LOG"
+{
+  printf 'argc=%d\n' "$#"
+  i=0
+  for arg in "$@"; do
+    printf 'arg[%d]=%s\n' "$i" "$arg"
+    i=$((i + 1))
+  done
+} >> "$HF_LOG"
 dir=""
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "--local-dir" ]; then
@@ -149,8 +171,12 @@ if ! render pull > "$work/pull.raw" 2> "$work/pull.render.err"; then
   sed 's/^/    /' "$work/pull.render.err" >&2
   exit 1
 fi
-stubify "$work/weights.raw" "$work/weights.sh"
-stubify "$work/pull.raw" "$work/pull.sh"
+if ! stubify "$work/weights.raw" "$work/weights.sh"; then
+  exit 1
+fi
+if ! stubify "$work/pull.raw" "$work/pull.sh"; then
+  exit 1
+fi
 
 if bash -n "$work/weights.sh" && bash -n "$work/pull.sh"; then
   ok "rendered weights and pull scripts have valid shell syntax"
@@ -164,6 +190,23 @@ reset_logs() {
   : > "$work/logs/systemctl.log"
 }
 
+# Compare the complete indexed argv record, rather than flattening arguments
+# with `$*`. Each expected argument is passed separately to this function.
+assert_hf_argv() {
+  local log="$1"
+  shift
+  local expected="$work/expected-hf.argv"
+  local i=0 arg
+  {
+    printf 'argc=%d\n' "$#"
+    for arg in "$@"; do
+      printf 'arg[%d]=%s\n' "$i" "$arg"
+      i=$((i + 1))
+    done
+  } > "$expected"
+  cmp -s "$expected" "$log"
+}
+
 # --- weights: fetch the requested revision, flip current, then verify restart.
 reset_logs
 rm -rf "$BASE" "$METRICS"
@@ -172,12 +215,15 @@ printf 'profile=qwen38-flash-next\nrevision=revtest\n' > "$INTENT_DIR/target-rev
 PATH="$work/bin:$PATH" HF_LOG="$work/logs/hf.log" SYSTEMCTL_LOG="$work/logs/systemctl.log" \
   bash "$work/weights.sh" > "$work/weights.out" 2> "$work/weights.err"
 weights_rc=$?
-expected_hf="hf download peonist-ai/halogen-qwen3.8-flash-next --revision revtest --local-dir $BASE/qwen38-flash-next/versions/revtest"
 expected_systemctl="systemctl --user try-restart halogen-flash.service
 systemctl --user is-active --quiet halogen-flash.service"
 current_target="$(readlink "$BASE/qwen38-flash-next/current" 2>/dev/null || true)"
-if [ "$weights_rc" -eq 0 ] && [ "$(cat "$work/logs/hf.log")" = "$expected_hf" ]; then
-  ok "weights passes repo, revision, and local-dir to hf"
+if [ "$weights_rc" -eq 0 ] && assert_hf_argv "$work/logs/hf.log" \
+  download \
+  peonist-ai/halogen-qwen3.8-flash-next \
+  --revision revtest \
+  --local-dir "$BASE/qwen38-flash-next/versions/revtest"; then
+  ok "weights passes repo, revision, and local-dir as separate hf argv entries"
 else
   fail "weights hf invocation (rc=$weights_rc): $(cat "$work/logs/hf.log")"
 fi
@@ -273,7 +319,9 @@ if ! render weights > "$work/weights-whitespace.raw" 2> "$work/weights-whitespac
   fail "could not render whitespace weights script"
   sed 's/^/    /' "$work/weights-whitespace.render.err" >&2
 else
-  stubify "$work/weights-whitespace.raw" "$work/weights.sh"
+  if ! stubify "$work/weights-whitespace.raw" "$work/weights.sh"; then
+    exit 1
+  fi
   if bash -n "$work/weights.sh"; then
     ok "whitespace weights script has valid shell syntax"
   else
@@ -282,10 +330,13 @@ else
   PATH="$work/bin:$PATH" HF_LOG="$work/logs/hf.log" SYSTEMCTL_LOG="$work/logs/systemctl.log" \
     bash "$work/weights.sh" > "$work/weights-whitespace.out" 2> "$work/weights-whitespace.err"
   whitespace_rc=$?
-  whitespace_hf="hf download peonist-ai/halogen-qwen3.8-flash-next --revision revtest --local-dir $BASE/qwen38-flash-next/versions/revtest"
   whitespace_target="$(readlink "$BASE/qwen38-flash-next/current" 2>/dev/null || true)"
   if [ "$whitespace_rc" -eq 0 ] \
-     && [ "$(cat "$work/logs/hf.log")" = "$whitespace_hf" ] \
+     && assert_hf_argv "$work/logs/hf.log" \
+       download \
+       peonist-ai/halogen-qwen3.8-flash-next \
+       --revision revtest \
+       --local-dir "$BASE/qwen38-flash-next/versions/revtest" \
      && [ "$(cat "$work/logs/systemctl.log")" = "$expected_systemctl" ] \
      && [ "$whitespace_target" = "$BASE/qwen38-flash-next/versions/revtest" ]; then
     ok "whitespace model, intent, restart, and current paths remain intact"
