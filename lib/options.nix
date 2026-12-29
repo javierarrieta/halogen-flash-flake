@@ -2,7 +2,7 @@
 rec {
   # The one shared pinned-image literal. scripts/bump-image.sh and the
   # bump-image workflow read and patch it here.
-  imageDefault = "ghcr.io/peonist-ai/halogen-flash-server:0.23.12@sha256:e5ed3f95d1ce493d781e028fb04af706e2f13f1c2a73291efc854c4c29d0b36f";
+  imageDefault = "ghcr.io/peonist-ai/halogen-flash-server:0.26.0@sha256:4f6363f2200d61eaf1dec68b557bcce3bd35e650fc071bbdb953a92efd03a530";
 
   options =
     {
