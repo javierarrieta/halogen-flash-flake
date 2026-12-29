@@ -5,6 +5,7 @@
   base ? "/tmp/halogen-flash-models",
   homeDirectory ? "/tmp/halogen-flash-home",
   metricsDir ? "",
+  unit ? false,
 }:
 let
   # Nix resolves path literals relative to this file, so ../. is the flake root.
@@ -47,19 +48,26 @@ let
   };
   c = ev.config;
 
-  # Home Manager normalizes ExecStart to a list. The module currently supplies
-  # one script for each service; joining also keeps this renderer usable if
-  # Home Manager represents the same command as multiple list entries.
+  serviceName =
+    if script == "weights" then
+      "halogen-flash-weights"
+    else if script == "pull" then
+      "halogen-flash-pull"
+    else
+      throw "unknown Home Manager script: ${script}";
+  service = c.systemd.user.services.${serviceName};
+
+  # Home Manager normalizes ExecStart to a list. The module supplies one script
+  # for each service; joining also keeps this renderer usable if Home Manager
+  # represents the same command as multiple list entries.
   serviceScript =
-    name:
     let
-      execStart = c.systemd.user.services.${name}.Service.ExecStart;
+      execStart = service.Service.ExecStart;
     in
     if builtins.isList execStart then builtins.concatStringsSep "\n" execStart else execStart;
 in
-if script == "weights" then
-  serviceScript "halogen-flash-weights"
-else if script == "pull" then
-  serviceScript "halogen-flash-pull"
-else
-  throw "unknown Home Manager script: ${script}"
+if unit then {
+  Environment = service.Service.Environment;
+  inherit (service.Service) ExecStart;
+} else
+  serviceScript

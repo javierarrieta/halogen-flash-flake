@@ -17,6 +17,7 @@ done
 python3 - "$work" <<'PY'
 import json
 import pathlib
+import re
 import sys
 
 root = pathlib.Path(sys.argv[1])
@@ -31,6 +32,24 @@ def commands(value):
     if isinstance(value, str):
         return [value]
     return value
+
+def require_user_manager_path(service):
+    entries = service["Service"]["Environment"]
+    path_entries = [entry for entry in entries if entry.startswith("PATH=")]
+    require(len(path_entries) == 1, "expected exactly one user-manager PATH")
+    entry = path_entries[0]
+    parts = entry[len("PATH="):].split(":")
+    require(parts[-2:] == ["/usr/bin", "/bin"], "user-manager PATH host fallback")
+    require(len(parts) == 4, "user-manager PATH must contain only declared tools and host fallback")
+    require(
+        any(re.fullmatch(r"/nix/store/[^/]+-coreutils-[^/]+/bin", part) for part in parts),
+        "user-manager PATH must declare coreutils",
+    )
+    require(
+        any(re.fullmatch(r"/nix/store/[^/]+-gnused-[^/]+/bin", part) for part in parts),
+        "user-manager PATH must declare gnused",
+    )
+    return entry
 
 def quoted(value):
     return '"' + value + '"'
@@ -65,7 +84,14 @@ weights = services["halogen-flash-weights"]
 require(weights["Install"]["WantedBy"] == ["default.target"], "weights Install.WantedBy")
 require(weights["Service"]["Type"] == "oneshot", "weights Type")
 require(not weights["Service"].get("RemainAfterExit"), "weights RemainAfterExit")
-require(weights["Service"]["Environment"] == ["HF_HOME=/home/test/models/qwen38-flash-next/.cache"], "weights HF_HOME")
+weights_path = require_user_manager_path(weights)
+require(
+    weights["Service"]["Environment"] == [
+        "HF_HOME=/home/test/models/qwen38-flash-next/.cache",
+        weights_path,
+    ],
+    "weights HF_HOME and user-manager utility PATH",
+)
 require(weights["Unit"]["StartLimitBurst"] == 5, "weights StartLimitBurst")
 require(weights["Unit"]["StartLimitIntervalSec"] == 3600, "weights StartLimitIntervalSec")
 require(weights["Service"]["Restart"] == "on-failure", "weights Restart")
@@ -76,19 +102,35 @@ require(paths["halogen-flash-weights"]["Path"]["PathChanged"] == "/home/test/.co
 require(paths["halogen-flash-weights"]["Path"]["Unit"] == "halogen-flash-weights.service", "weights Path.Unit")
 
 pull = services["halogen-flash-pull"]
+pull_start = commands(pull["Service"]["ExecStart"])
+require(len(pull_start) == 1, "pull ExecStart must contain one executable")
+require(
+    re.fullmatch(r"/nix/store/[^/]+-halogen-flash-pull", pull_start[0]) is not None,
+    "pull ExecStart must be a writeShellScript store path, not raw shell text",
+)
+require(
+    not any("set -u" in command or "\n" in command for command in pull_start),
+    "pull ExecStart must not contain raw script text",
+)
 require(pull["Install"]["WantedBy"] == ["default.target"], "pull Install.WantedBy")
 require(pull["Service"]["Type"] == "oneshot", "pull Type")
 require(not pull["Service"].get("RemainAfterExit"), "pull RemainAfterExit")
 require(pull["Service"]["TimeoutStartSec"] == "30min", "pull TimeoutStartSec")
 require("Restart" not in pull["Service"], "pull must not restart")
 require(not any(k.startswith("StartLimit") for k in pull.get("Unit", {})), "pull start limits")
+pull_path = require_user_manager_path(pull)
+require(weights_path == pull_path, "weights and pull must use the same utility PATH")
 pull_env = pull["Service"]["Environment"]
-for entry in [
-    "HALOGEN_IMAGE_FILE=/home/test/.config/halogen-flash/desired-image",
-    "HALOGEN_LOCAL_IMAGE=localhost/halogen-flash-server:pinned",
-    "HALOGEN_STATE_DIR=/home/test/.local/state/halogen-flash",
-]:
-    require(entry in pull_env, "pull environment " + entry)
+require(
+    pull_env == [
+        "HF_HOME=/home/test/models/qwen38-flash-next/.cache",
+        pull_path,
+        "HALOGEN_IMAGE_FILE=/home/test/.config/halogen-flash/desired-image",
+        "HALOGEN_LOCAL_IMAGE=localhost/halogen-flash-server:pinned",
+        "HALOGEN_STATE_DIR=/home/test/.local/state/halogen-flash",
+    ],
+    "pull environment and user-manager utility PATH",
+)
 require(paths["halogen-flash-image"]["Install"]["WantedBy"] == ["default.target"], "image path install")
 require(paths["halogen-flash-image"]["Path"]["PathChanged"] == "/home/test/.config/halogen-flash/desired-image", "image PathChanged")
 require(paths["halogen-flash-image"]["Path"]["Unit"] == "halogen-flash-pull.service", "image Path.Unit")
@@ -150,15 +192,19 @@ whitespace_services = halogen_units(whitespace["services"])
 whitespace_paths = halogen_units(whitespace["paths"])
 whitespace_hf = quoted("HF_HOME=/home/test models/base/qwen38-flash-next/.cache")
 require(whitespace_services["halogen-flash"]["Service"]["Environment"] == [whitespace_hf], "whitespace role HF_HOME")
-require(whitespace_services["halogen-flash-weights"]["Service"]["Environment"] == [whitespace_hf], "whitespace weights HF_HOME")
+require(
+    whitespace_services["halogen-flash-weights"]["Service"]["Environment"] == [whitespace_hf, weights_path],
+    "whitespace weights HF_HOME and utility PATH",
+)
 require(
     whitespace_services["halogen-flash-pull"]["Service"]["Environment"] == [
         whitespace_hf,
+        pull_path,
         quoted("HALOGEN_IMAGE_FILE=/home/test home/.config/halogen-flash/desired-image"),
         "HALOGEN_LOCAL_IMAGE=localhost/halogen-flash-server:pinned",
         quoted("HALOGEN_STATE_DIR=/home/test home/.local/state/halogen-flash"),
     ],
-    "whitespace pull environment",
+    "whitespace pull environment and utility PATH",
 )
 require(
     whitespace_paths["halogen-flash-weights"]["Path"]["PathChanged"]

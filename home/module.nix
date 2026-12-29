@@ -85,22 +85,29 @@ let
   sysdArg = container.sysdArg lib;
   sysdEnvironment = entries: map sysdArg entries;
   unitEnvironment = [ "HF_HOME=${modelsDir}/.cache" ];
+  # User-manager services do not inherit a NixOS system PATH. Declare the
+  # unqualified utilities used by the weights/pull scripts, with host fallback
+  # directories for any host-provided helpers.
+  userManagerPath = "${pkgs.coreutils}/bin:${pkgs.gnused}/bin:/usr/bin:/bin";
+  scriptUnitEnvironment = unitEnvironment ++ [ "PATH=${userManagerPath}" ];
 
-  pullScript = scripts.pullScript {
-    inherit lib pkgs cfg roleUnitNames;
-    podmanPkg = pkgs.podman;
-    profiles = p;
-    imageFile = desiredImageFile;
-    inherit stateDir;
-    systemctlBin = "${pkgs.systemd}/bin/systemctl";
-    systemctlUser = true;
-    # These values are only used by the NixOS runuser branch. Home Manager
-    # runs podman directly as the user and never drops privileges.
-    serviceUser = config.home.username;
-    home = config.home.homeDirectory;
-    runtimeDir = "";
-    dropPrivileges = false;
-  };
+  pullScript = pkgs.writeShellScript "halogen-flash-pull" (
+    scripts.pullScript {
+      inherit lib pkgs cfg roleUnitNames;
+      podmanPkg = pkgs.podman;
+      profiles = p;
+      imageFile = desiredImageFile;
+      inherit stateDir;
+      systemctlBin = "${pkgs.systemd}/bin/systemctl";
+      systemctlUser = true;
+      # These values are only used by the NixOS runuser branch. Home Manager
+      # runs podman directly as the user and never drops privileges.
+      serviceUser = config.home.username;
+      home = config.home.homeDirectory;
+      runtimeDir = "";
+      dropPrivileges = false;
+    }
+  );
 
   mkRoleUnit =
     roleName:
@@ -189,7 +196,7 @@ in
         Install.WantedBy = [ "default.target" ];
         Service = {
           Type = "oneshot";
-          Environment = sysdEnvironment unitEnvironment;
+          Environment = sysdEnvironment scriptUnitEnvironment;
           ExecStart = "${weightsSyncScript}";
           TimeoutStartSec = "2d";
           Restart = "on-failure";
@@ -218,7 +225,7 @@ in
         Service = {
           Type = "oneshot";
           TimeoutStartSec = "30min";
-          Environment = sysdEnvironment (unitEnvironment ++ [
+          Environment = sysdEnvironment (scriptUnitEnvironment ++ [
             "HALOGEN_IMAGE_FILE=${desiredImageFile}"
             "HALOGEN_LOCAL_IMAGE=${localImage}"
             "HALOGEN_STATE_DIR=${stateDir}"

@@ -8,6 +8,7 @@ cd "$(dirname "$0")/.."
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin" "$work/logs"
+bash_bin="$(command -v bash)"
 
 status=0
 ok() { printf 'ok: %s\n' "$*"; }
@@ -32,17 +33,32 @@ render() { # weights|pull -> raw script on stdout
     "import ./tests/home-scripts-render.nix { script = \"$name\"; base = \"$BASE\"; homeDirectory = \"$HOME_DIR\"; metricsDir = \"$METRICS\"; }"
 }
 
-stubify() { # raw-script output-script
+render_unit() { # weights|pull -> rendered service JSON
+  local name="$1"
+  nix eval --impure --json --expr \
+    "import ./tests/home-scripts-render.nix { script = \"$name\"; base = \"$BASE\"; homeDirectory = \"$HOME_DIR\"; metricsDir = \"$METRICS\"; unit = true; }"
+}
+
+stubify() { # raw-script output-script [stub-dir] [use-host-tools]
   local input="$1" output="$2"
+  local stub_dir="${3:-$work/bin}"
+  local use_host_tools="${4:-true}"
+  local timeout_bin="$(command -v timeout)"
+  local grep_bin="$(command -v grep)"
   local store_binary_re="/nix/store/[^ \"']*/bin/"
   local grep_rc
+  if [ "$use_host_tools" = false ]; then
+    # The minimal regression must not silently use host timeout/grep tools.
+    timeout_bin="$stub_dir/timeout"
+    grep_bin="$stub_dir/grep"
+  fi
   if ! sed -E \
-    -e "s|/nix/store/[^ \"']*/bin/hf|$work/bin/hf|g" \
-    -e "s|/nix/store/[^ \"']*/bin/podman|$work/bin/podman|g" \
-    -e "s|/nix/store/[^ \"']*/bin/systemctl|$work/bin/systemctl|g" \
-    -e "s|/nix/store/[^ \"']*/bin/sleep|$work/bin/sleep|g" \
-    -e "s|/nix/store/[^ \"']*/bin/timeout|$(command -v timeout)|g" \
-    -e "s|/nix/store/[^ \"']*/bin/grep|$(command -v grep)|g" \
+    -e "s|/nix/store/[^ \"']*/bin/hf|$stub_dir/hf|g" \
+    -e "s|/nix/store/[^ \"']*/bin/podman|$stub_dir/podman|g" \
+    -e "s|/nix/store/[^ \"']*/bin/systemctl|$stub_dir/systemctl|g" \
+    -e "s|/nix/store/[^ \"']*/bin/sleep|$stub_dir/sleep|g" \
+    -e "s|/nix/store/[^ \"']*/bin/timeout|$timeout_bin|g" \
+    -e "s|/nix/store/[^ \"']*/bin/grep|$grep_bin|g" \
     "$input" > "$output"; then
     fail "sed failed while stubifying $input"
     return 1
@@ -160,6 +176,10 @@ cat > "$work/bin/sleep" <<'EOF'
 exit 0
 EOF
 chmod +x "$work/bin/hf" "$work/bin/systemctl" "$work/bin/podman" "$work/bin/sleep"
+# Use an absolute interpreter so the minimal-PATH runs do not need host bash.
+for stub in hf systemctl podman sleep; do
+  sed -i "1s|.*|#!$bash_bin|" "$work/bin/$stub"
+done
 
 if ! render weights > "$work/weights.raw" 2> "$work/weights.render.err"; then
   fail "could not render Home Manager weights script"
@@ -175,6 +195,48 @@ if ! stubify "$work/weights.raw" "$work/weights.sh"; then
   exit 1
 fi
 if ! stubify "$work/pull.raw" "$work/pull.sh"; then
+  exit 1
+fi
+
+# The minimal-PATH fixtures contain only hf, podman, and systemctl stubs.
+# Other absolute tools are deliberately left unavailable in these scripts.
+mkdir -p "$work/minimal-bin"
+for tool in hf podman systemctl; do
+  ln -s "$work/bin/$tool" "$work/minimal-bin/$tool" || exit 1
+done
+if ! stubify "$work/weights.raw" "$work/weights.minimal.sh" "$work/minimal-bin" false; then
+  exit 1
+fi
+if ! stubify "$work/pull.raw" "$work/pull.minimal.sh" "$work/minimal-bin" false; then
+  exit 1
+fi
+
+if ! render_unit weights > "$work/weights-unit.json" || ! render_unit pull > "$work/pull-unit.json"; then
+  fail "could not render Home Manager unit environments"
+  exit 1
+fi
+if ! python3 - "$work" <<'PY'
+import json
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1])
+for name in ("weights", "pull"):
+    unit = json.loads((root / f"{name}-unit.json").read_text())
+    entries = unit["Environment"]
+    path_entries = [entry for entry in entries if entry.startswith("PATH=")]
+    assert len(path_entries) == 1, (name, entries)
+    parts = path_entries[0][len("PATH="):].split(":")
+    assert parts[-2:] == ["/usr/bin", "/bin"], (name, parts)
+    assert any(re.fullmatch(r"/nix/store/[^/]+-coreutils-[^/]+/bin", part) for part in parts), (name, parts)
+    assert any(re.fullmatch(r"/nix/store/[^/]+-gnused-[^/]+/bin", part) for part in parts), (name, parts)
+    dependencies = [part for part in parts if part not in ("/usr/bin", "/bin")]
+    assert len(dependencies) == 2, (name, parts)
+    (root / f"{name}.minimal-path").write_text(":".join(dependencies))
+PY
+then
+  fail "Home Manager units do not declare coreutils and gnused on a minimal PATH"
   exit 1
 fi
 
@@ -243,6 +305,25 @@ else
   fail "weights current link: $current_target"
 fi
 
+# --- minimal-PATH weights: only the declared Nix tools and three stubs.
+reset_logs
+rm -rf "$BASE" "$METRICS"
+mkdir -p "$METRICS"
+printf 'profile=qwen38-flash-next\nrevision=revtest\n' > "$INTENT_DIR/target-revision"
+minimal_weights_path="$(cat "$work/weights.minimal-path"):$work/minimal-bin"
+PATH="$minimal_weights_path" HF_LOG="$work/logs/hf.log" SYSTEMCTL_LOG="$work/logs/systemctl.log" \
+  "$bash_bin" "$work/weights.minimal.sh" > "$work/weights-minimal.out" 2> "$work/weights-minimal.err"
+minimal_weights_rc=$?
+minimal_current_target="$(readlink "$BASE/qwen38-flash-next/current" 2>/dev/null || true)"
+if [ "$minimal_weights_rc" -eq 0 ] \
+   && [ "$minimal_current_target" = "$BASE/qwen38-flash-next/versions/revtest" ] \
+   && [ "$(cat "$work/logs/systemctl.log")" = "$expected_systemctl" ] \
+   && ! grep -q 'command not found' "$work/weights-minimal.err"; then
+  ok "weights succeeds with only its declared utility PATH and hf/systemctl stubs"
+else
+  fail "minimal-PATH weights execution (rc=$minimal_weights_rc): $(cat "$work/weights-minimal.err")"
+fi
+
 # --- pull success: direct rootless podman, pinned tag, non-blocking restart.
 reset_logs
 rm -rf "$STATE_DIR" "$METRICS" "$work/image-present" "$work/tag-present"
@@ -275,6 +356,35 @@ if ! grep -qE '(^|[[:space:]])(runuser|/nix/store/[^ ]*/runuser)([[:space:]]|$)'
   ok "pull script invokes podman directly without privilege dropping"
 else
   fail "pull script contains a privilege-drop invocation"
+fi
+
+# --- minimal-PATH pull: pre-existing images avoid timeout/grep/sleep paths.
+# A stale marker makes cat observable: without it, the script would incorrectly
+# take the no-restart early exit instead of completing the hand-off.
+reset_logs
+rm -rf "$STATE_DIR" "$METRICS" "$work/image-present" "$work/tag-present"
+mkdir -p "$METRICS" "$STATE_DIR"
+printf 'image=%s\ndigest=%s\n' "$IMAGE" "$DIGEST" > "$INTENT_DIR/desired-image"
+printf 'img-old\n' > "$STATE_DIR/published-image-id"
+: > "$work/image-present"
+: > "$work/tag-present"
+minimal_pull_path="$(cat "$work/pull.minimal-path"):$work/minimal-bin"
+PATH="$minimal_pull_path" \
+  PODMAN_LOG="$work/logs/podman.log" SYSTEMCTL_LOG="$work/logs/systemctl.log" \
+  IMAGE="$IMAGE" LOCAL_IMAGE="$LOCAL_IMAGE" HALOGEN_LOCAL_IMAGE="$LOCAL_IMAGE" \
+  IMAGE_PRESENT_MARKER="$work/image-present" TAG_PRESENT_MARKER="$work/tag-present" \
+  PINNED_ID=img-new TAG_ID=img-new LOCAL_DIGESTS= PULL_OK=1 \
+  "$bash_bin" "$work/pull.minimal.sh" > "$work/pull-minimal.out" 2> "$work/pull-minimal.err"
+minimal_pull_rc=$?
+if [ "$minimal_pull_rc" -eq 0 ] \
+   && [ "$(cat "$STATE_DIR/published-image-id" 2>/dev/null || true)" = "img-new" ] \
+   && [ "$(cat "$work/logs/systemctl.log")" = "systemctl --user try-restart --no-block halogen-flash.service" ] \
+   && grep -qF 'halogen_image_state{state="ok"} 1' "$METRICS/halogen-image.prom" \
+   && grep -q '^podman image exists ' "$work/logs/podman.log" \
+   && ! grep -q 'command not found' "$work/pull-minimal.err"; then
+  ok "pull succeeds with only its declared utility PATH and podman/systemctl stubs"
+else
+  fail "minimal-PATH pull execution (rc=$minimal_pull_rc): $(cat "$work/pull-minimal.err")"
 fi
 
 # --- registry failure: bounded retries, non-fatal pull_failed, no restart/tag.
