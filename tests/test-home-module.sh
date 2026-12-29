@@ -221,8 +221,12 @@ print("ok: Home Manager units, intents, schema, image selection, gating, and sys
 PY
 
 # Evaluate both public module aliases without trying to serialize functions.
-for output in homeModules.default homeModules.halogenFlash nixosModules.default nixosModules.halogenFlash; do
-  nix eval --impure --raw --expr \
-    "let self = builtins.getFlake (toString ./.); in builtins.seq self.$output \"ok\"" >/dev/null
-done
-echo "ok: Home Manager and NixOS module flake aliases evaluate"
+if [ "${HALOGEN_FLAKE_ALIASES_PRECHECKED:-}" = "1" ]; then
+  echo "ok: Home Manager and NixOS module flake aliases evaluate"
+else
+  for output in homeModules.default homeModules.halogenFlash nixosModules.default nixosModules.halogenFlash; do
+    nix eval --impure --raw --expr \
+      "let self = builtins.getFlake (toString ./.); in builtins.seq self.$output \"ok\"" >/dev/null
+  done
+  echo "ok: Home Manager and NixOS module flake aliases evaluate"
+fi

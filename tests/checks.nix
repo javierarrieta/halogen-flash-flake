@@ -18,6 +18,15 @@ let
       NIX_CONFIG = "experimental-features = nix-command flakes\nsandbox = false";
       # Keep the locked inputs available to the tests' impure getFlake calls.
       FLAKE_INPUT_PATHS = "${self.inputs.nixpkgs.outPath} ${self.inputs.home-manager.outPath}";
+      HALOGEN_NIXPKGS_PATH = "${self.inputs.nixpkgs.outPath}";
+      HALOGEN_HOME_MANAGER_PATH = "${self.inputs.home-manager.outPath}";
+      # Force the module aliases at evaluation time; nested nix in the sandbox
+      # cannot fetch flake inputs from the network.
+      HALOGEN_FLAKE_ALIASES_PRECHECKED = builtins.seq self.homeModules.default (
+        builtins.seq self.homeModules.halogenFlash (
+          builtins.seq self.nixosModules.default (builtins.seq self.nixosModules.halogenFlash "1")
+        )
+      );
     } // extraEnv) ''
       set -euo pipefail
       export NIX_PATH NIX_CONFIG

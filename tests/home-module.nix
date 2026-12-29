@@ -1,9 +1,18 @@
 { scenario ? "enabled" }:
 let
   # Nix resolves path literals relative to this file, so ../. is the flake root.
-  self = builtins.getFlake (toString ../.);
-  hm = self.inputs.home-manager;
-  pkgs = import self.inputs.nixpkgs { system = "x86_64-linux"; };
+  nixpkgsPath = builtins.getEnv "HALOGEN_NIXPKGS_PATH";
+  hmPath = builtins.getEnv "HALOGEN_HOME_MANAGER_PATH";
+  self =
+    if nixpkgsPath == "" || hmPath == "" then builtins.getFlake (toString ../.) else null;
+  pkgs = import (if nixpkgsPath == "" then self.inputs.nixpkgs else nixpkgsPath) {
+    system = "x86_64-linux";
+  };
+  hm =
+    if hmPath == "" then
+      self.inputs.home-manager
+    else
+      { lib = import (hmPath + "/lib") { inherit (pkgs) lib; }; };
   module = import ../home/module.nix;
 
   enabled = {
