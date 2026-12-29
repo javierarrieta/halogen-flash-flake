@@ -23,7 +23,7 @@ let
       export NIX_PATH NIX_CONFIG
 
       work="$(mktemp -d)"
-      trap 'rm -rf "$work"' EXIT
+      trap 'chmod -R u+w "$work" 2>/dev/null || true; rm -rf "$work" 2>/dev/null || true' EXIT
       export HOME="$work/home"
       mkdir -p "$HOME" "$work/tools"
 
