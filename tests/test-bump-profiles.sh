@@ -230,8 +230,8 @@ else
 fi
 SH
 chmod +x "$tmp/bin/curl"
-cp nixos/module.nix "$tmp/module.nix"
-cp nixos/module.nix "$tmp/module.before"
+cp lib/options.nix "$tmp/module.nix"
+cp lib/options.nix "$tmp/module.before"
 cp nixos/profiles.json "$tmp/profiles.json"
 cp nixos/profiles.json "$tmp/profiles.before"
 other_rev_before="$(python3 - "$tmp/profiles.json" <<'PY'
@@ -303,11 +303,11 @@ if other["revision"] != other_rev_before:
 print("ok: weights-only bump patched temp profiles copy only")
 PY
 
-if cmp -s nixos/module.nix "$tmp/module.before"; then
-  echo "ok: real nixos/module.nix untouched by bump fixture"
+if cmp -s lib/options.nix "$tmp/module.before"; then
+  echo "ok: real lib/options.nix untouched by bump fixture"
 else
-  echo "FAIL: bump fixture rewrote real nixos/module.nix" >&2
-  diff -u "$tmp/module.before" nixos/module.nix >&2 || true
+  echo "FAIL: bump fixture rewrote real lib/options.nix" >&2
+  diff -u "$tmp/module.before" lib/options.nix >&2 || true
   exit 1
 fi
 
@@ -583,10 +583,10 @@ if profiles["qwen38-flash-next"]["revision"] != qwen38_cur:
 print("ok: docs-only qwen4 commit left both pins untouched")
 PY
 
-if cmp -s nixos/module.nix "$tmp/module.before"; then
-  echo "ok: real nixos/module.nix untouched by multi-profile fixtures"
+if cmp -s lib/options.nix "$tmp/module.before"; then
+  echo "ok: real lib/options.nix untouched by multi-profile fixtures"
 else
-  echo "FAIL: multi-profile fixture rewrote real nixos/module.nix" >&2
+  echo "FAIL: multi-profile fixture rewrote real lib/options.nix" >&2
   exit 1
 fi
 if cmp -s nixos/profiles.json "$tmp/profiles.before"; then

@@ -2,7 +2,7 @@
 #
 # Why a hand-rolled workflow instead of Dependabot: the "halogen version"
 # here is a string literal in the `image` option default in
-# nixos/module.nix, not a flake input. Dependabot's `nix` ecosystem only
+# lib/options.nix, not a flake input. Dependabot's `nix` ecosystem only
 # rewrites flake.lock (plus pinned input URLs in flake.nix), and its
 # docker/docker-compose ecosystems only parse Dockerfiles, compose files and
 # k8s manifests -- neither of them looks at a .nix file. Renovate's regex
@@ -74,7 +74,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve the newest upstream tag and patch nixos/module.nix
+      - name: Resolve the newest upstream tag and patch lib/options.nix
         id: bump
         env:
           TARGET: ${{ inputs.version }}
@@ -103,7 +103,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$BRANCH"
-          git add nixos/module.nix nixos/profiles.json
+          git add lib/options.nix nixos/profiles.json
           git commit -m "$PR_TITLE"
           git push -u origin "$BRANCH"
 
@@ -132,7 +132,7 @@ jobs:
                 printf '%s\n' "$WEIGHTS_DETAILS"
               fi
             else
-              echo "Patched \`nixos/module.nix\` / \`nixos/profiles.json\`; PR opened."
+              echo "Patched \`lib/options.nix\` / \`nixos/profiles.json\`; PR opened."
               echo
               if [ "$IMAGE_CHANGED" = "true" ]; then
                 echo "- image: \`${CURRENT}\` -> \`${NEW}\`"
@@ -207,8 +207,8 @@ jobs:
           ')"
           echo "module evaluates; image = ${image}"
           # Catch a bump that landed on the wrong literal.
-          if ! grep -qF "\"${image}\"" nixos/module.nix; then
-            echo "::error::evaluated image does not appear literally in nixos/module.nix" >&2
+          if ! grep -qF "\"${image}\"" lib/options.nix; then
+            echo "::error::evaluated image does not appear literally in lib/options.nix" >&2
             exit 1
           fi
 
