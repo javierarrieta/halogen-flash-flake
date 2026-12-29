@@ -1,7 +1,7 @@
 { pkgs, self }:
 let
-  runTest = name: scripts:
-    pkgs.runCommand "halogen-flash-${name}-check" {
+  runTest = name: scripts: extraEnv:
+    pkgs.runCommand "halogen-flash-${name}-check" ({
       nativeBuildInputs = with pkgs; [
         bash
         coreutils
@@ -18,7 +18,7 @@ let
       NIX_CONFIG = "experimental-features = nix-command flakes\nsandbox = false";
       # Keep the locked inputs available to the tests' impure getFlake calls.
       FLAKE_INPUT_PATHS = "${self.inputs.nixpkgs.outPath} ${self.inputs.home-manager.outPath}";
-    } ''
+    } // extraEnv) ''
       set -euo pipefail
       export NIX_PATH NIX_CONFIG
 
@@ -42,11 +42,21 @@ let
 
       touch "$out"
     '';
+  # Build the stub-podman launcher outside the sandboxed check so the test
+  # never runs a nested `nix build`.
+  launcherStub = import ../launcher.nix {
+    inherit pkgs;
+    podman = pkgs.writeShellScriptBin "podman" ''
+      printf '%s\n' "$*" >> "$PODMAN_LOG"
+    '';
+  };
 in
 {
-  shared = runTest "shared" [ "test-shared-profiles.sh" "test-container-contract.sh" ];
-  launcher = runTest "launcher" [ "test-launcher.sh" ];
-  home-module = runTest "home-module" [ "test-home-module.sh" ];
-  home-scripts = runTest "home-scripts" [ "test-home-scripts.sh" ];
-  flake-outputs = runTest "flake-outputs" [ "test-flake-outputs.sh" ];
+  shared = runTest "shared" [ "test-shared-profiles.sh" "test-container-contract.sh" ] { };
+  launcher = runTest "launcher" [ "test-launcher.sh" ] {
+    HALOGEN_LAUNCHER_BIN = "${launcherStub}/bin/halogen-flash-server";
+  };
+  home-module = runTest "home-module" [ "test-home-module.sh" ] { };
+  home-scripts = runTest "home-scripts" [ "test-home-scripts.sh" ] { };
+  flake-outputs = runTest "flake-outputs" [ "test-flake-outputs.sh" ] { };
 }

@@ -10,14 +10,18 @@ cd "$(dirname "$0")/.."
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-if ! nix build --impure --expr 'import ./tests/launcher-build.nix' -o "$work/launcher" > "$work/build.log" 2>&1; then
-  echo "FAIL: could not build the launcher" >&2
-  sed 's/^/    /' "$work/build.log" >&2
-  exit 1
+if [ -n "${HALOGEN_LAUNCHER_BIN:-}" ]; then
+  launcher="$HALOGEN_LAUNCHER_BIN"
+else
+  if ! nix build --impure --expr 'import ./tests/launcher-build.nix' -o "$work/launcher" > "$work/build.log" 2>&1; then
+    echo "FAIL: could not build the launcher" >&2
+    sed 's/^/    /' "$work/build.log" >&2
+    exit 1
+  fi
+  launcher="$work/launcher/bin/halogen-flash-server"
 fi
 
 expected_image="$(nix-instantiate --eval --raw --expr 'let options = import ./lib/options.nix; in options.imageDefault')"
-launcher="$work/launcher/bin/halogen-flash-server"
 default_profile="qwen38-flash-next"
 default_repo="peonist-ai/halogen-qwen3.8-flash-next"
 qwen4_profile="qwen4-35b-a3b-ht4"
