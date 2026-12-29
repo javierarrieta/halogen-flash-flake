@@ -80,6 +80,10 @@ let
   imageParts = container.imageParts cfg.image;
   localImage = container.localImage;
   runImage = if cfg.pull.enable then localImage else cfg.image;
+  # Home Manager renders these values directly into unit INI files. Quote the
+  # complete assignment or path so whitespace remains one systemd argument.
+  sysdArg = container.sysdArg lib;
+  sysdEnvironment = entries: map sysdArg entries;
   unitEnvironment = [ "HF_HOME=${modelsDir}/.cache" ];
 
   pullScript = scripts.pullScript {
@@ -110,7 +114,7 @@ let
       };
       Install.WantedBy = [ "default.target" ];
       Service = {
-        Environment = unitEnvironment;
+        Environment = sysdEnvironment unitEnvironment;
         ExecStartPre = [ weightsPreCheck ];
         Restart = "on-failure";
         RestartSec = "30";
@@ -185,7 +189,7 @@ in
         Install.WantedBy = [ "default.target" ];
         Service = {
           Type = "oneshot";
-          Environment = [ "HF_HOME=${modelsDir}/.cache" ];
+          Environment = sysdEnvironment unitEnvironment;
           ExecStart = "${weightsSyncScript}";
           TimeoutStartSec = "2d";
           Restart = "on-failure";
@@ -196,7 +200,7 @@ in
       systemd.user.paths."halogen-flash-weights" = {
         Install.WantedBy = [ "default.target" ];
         Path = {
-          PathChanged = targetRevisionFile;
+          PathChanged = sysdArg targetRevisionFile;
           Unit = "halogen-flash-weights.service";
         };
       };
@@ -214,11 +218,11 @@ in
         Service = {
           Type = "oneshot";
           TimeoutStartSec = "30min";
-          Environment = unitEnvironment ++ [
+          Environment = sysdEnvironment (unitEnvironment ++ [
             "HALOGEN_IMAGE_FILE=${desiredImageFile}"
             "HALOGEN_LOCAL_IMAGE=${localImage}"
             "HALOGEN_STATE_DIR=${stateDir}"
-          ];
+          ]);
           ExecStart = "${pullScript}";
         };
       };
@@ -226,7 +230,7 @@ in
       systemd.user.paths."halogen-flash-image" = {
         Install.WantedBy = [ "default.target" ];
         Path = {
-          PathChanged = desiredImageFile;
+          PathChanged = sysdArg desiredImageFile;
           Unit = "halogen-flash-pull.service";
         };
       };

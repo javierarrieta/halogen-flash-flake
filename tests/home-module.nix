@@ -34,7 +34,15 @@ let
         };
       };
     };
+    whitespace = enabled // {
+      services.halogenFlash = enabled.services.halogenFlash // {
+        modelsBaseDir = "/home/test models/base";
+      };
+    };
   };
+
+  homeDirectory =
+    if scenario == "whitespace" then "/home/test home" else "/home/test";
 
   ev = hm.lib.homeManagerConfiguration {
     inherit pkgs;
@@ -42,7 +50,7 @@ let
       module
       {
         home.username = "test";
-        home.homeDirectory = "/home/test";
+        home.homeDirectory = homeDirectory;
         # release-26.05 requires an explicit state version.
         home.stateVersion = "26.05";
       }

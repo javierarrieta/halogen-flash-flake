@@ -10,7 +10,7 @@ render() {
     "import ./tests/home-module.nix { scenario = \"$1\"; }"
 }
 
-for scenario in enabled disabled noPull split unversioned; do
+for scenario in enabled disabled noPull split unversioned whitespace; do
   render "$scenario" > "$work/$scenario.json"
 done
 
@@ -31,6 +31,9 @@ def commands(value):
     if isinstance(value, str):
         return [value]
     return value
+
+def quoted(value):
+    return '"' + value + '"'
 
 def require(condition, message):
     if not condition:
@@ -140,7 +143,35 @@ unversioned_pre = commands(unversioned_services["halogen-flash"]["Service"]["Exe
 require(any("hf download peonist-ai/halogen-qwen3.8-flash-next" in command for command in unversioned_pre), "unversioned hf download")
 require(any("--local-dir '/home/test/models/qwen38-flash-next'" in command for command in unversioned_pre), "unversioned models dir")
 
-print("ok: Home Manager units, intents, schema, image selection, and gating")
+# Whitespace in both home and model paths must remain inside one systemd
+# argument. Safe values (the local image) stay unquoted.
+whitespace = load("whitespace")
+whitespace_services = halogen_units(whitespace["services"])
+whitespace_paths = halogen_units(whitespace["paths"])
+whitespace_hf = quoted("HF_HOME=/home/test models/base/qwen38-flash-next/.cache")
+require(whitespace_services["halogen-flash"]["Service"]["Environment"] == [whitespace_hf], "whitespace role HF_HOME")
+require(whitespace_services["halogen-flash-weights"]["Service"]["Environment"] == [whitespace_hf], "whitespace weights HF_HOME")
+require(
+    whitespace_services["halogen-flash-pull"]["Service"]["Environment"] == [
+        whitespace_hf,
+        quoted("HALOGEN_IMAGE_FILE=/home/test home/.config/halogen-flash/desired-image"),
+        "HALOGEN_LOCAL_IMAGE=localhost/halogen-flash-server:pinned",
+        quoted("HALOGEN_STATE_DIR=/home/test home/.local/state/halogen-flash"),
+    ],
+    "whitespace pull environment",
+)
+require(
+    whitespace_paths["halogen-flash-weights"]["Path"]["PathChanged"]
+    == quoted("/home/test home/.config/halogen-flash/target-revision"),
+    "whitespace weights PathChanged",
+)
+require(
+    whitespace_paths["halogen-flash-image"]["Path"]["PathChanged"]
+    == quoted("/home/test home/.config/halogen-flash/desired-image"),
+    "whitespace image PathChanged",
+)
+
+print("ok: Home Manager units, intents, schema, image selection, gating, and systemd quoting")
 PY
 
 # Evaluate both public module aliases without trying to serialize functions.
