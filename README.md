@@ -228,7 +228,7 @@ Generated units depend on the configuration:
 
 - role service `halogen-flash.service` in `all` mode, or `halogen-flash-engine.service` and `halogen-flash-api.service` in `split` mode;
 - `halogen-flash-weights.path` and `halogen-flash-weights.service` when `download.enable` and `download.toVersionedDir` are enabled;
-- `halogen-flash-pull.path`, `halogen-flash-pull.timer`, and `halogen-flash-pull.service` when `pull.enable` is enabled.
+- `halogen-flash-image.path`, `halogen-flash-pull.timer`, and `halogen-flash-pull.service` when `pull.enable` is enabled.
 
 Home Manager cannot configure these host-level prerequisites:
 
