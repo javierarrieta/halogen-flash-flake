@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Added the launcher outputs `packages.x86_64-linux.default`,
+  `packages.x86_64-linux.halogen-flash-server`,
+  `apps.x86_64-linux.default`, and `apps.x86_64-linux.halogen-flash-server`;
+  added `homeModules.default` and `homeModules.halogenFlash`; and added
+  `nixosModules.halogenFlash` as an alias of `nixosModules.default`.
+
 ## Breaking changes — model profiles (2026-12-20, PR #79)
 
 - `services.halogenFlash.modelsDir` was removed and replaced by the required

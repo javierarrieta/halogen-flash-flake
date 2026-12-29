@@ -6,10 +6,13 @@
 #   --group-add keep-groups              podman extension: pass GID memberships through
 #   --ipc=host                           load-bearing; no shm_size substitutes for it
 #   --ulimit memlock=-1:-1
-# The weights are NOT fetched from inside the container: this module either
+# In this NixOS module, the weights are NOT fetched from inside the container: this module either
 # uses a pre-provisioned directory or runs `hf download` (the hf-hub CLI is
 # idempotent and resumes/re-verifies), so the models volume can be read-only
-# and a deployed server makes no outbound connections.
+# and a deployed server makes no outbound connections. This describes only the
+# NixOS module, not the launcher or Home Manager: `nix run` uses the upstream
+# container's `HALOGEN_DOWNLOAD` first-start fetch and therefore needs a writable
+# models mount when downloading is enabled.
 #
 # Versioned weights layout (the default, `download.toVersionedDir = true`).
 # `modelsBaseDir` is REQUIRED. The effective weights directory is
