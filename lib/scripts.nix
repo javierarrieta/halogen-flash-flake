@@ -45,6 +45,9 @@ rec {
     let
       systemctl = systemctlBin;
       systemctlPrefix = lib.optionalString systemctlUser "--user ";
+      # Home Manager paths may contain whitespace or shell metacharacters.
+      # Quote them there; NixOS keeps its existing raw assignments byte-for-byte.
+      quotePath = p: if systemctlUser then lib.escapeShellArg p else p;
     in
     ''
     set -eu
@@ -54,7 +57,7 @@ rec {
     versionsDir=${lib.escapeShellArg profiles.versionsDir}
     currentLink=${lib.escapeShellArg profiles.currentLink}
     repo=${lib.escapeShellArg cfg.download.repo}
-    targetRevisionFile=${targetRevisionFile}
+    targetRevisionFile=${quotePath targetRevisionFile}
     hf=${pkgs.python3Packages.huggingface-hub}/bin/hf
     systemctl=${systemctl}
     restartUnits=${lib.escapeShellArg (lib.concatMapStringsSep " " (u: u + ".service") roleUnitNames)}
@@ -377,6 +380,10 @@ rec {
     let
       systemctl = systemctlBin;
       systemctlPrefix = lib.optionalString systemctlUser "--user ";
+      # Home Manager paths may contain whitespace or shell metacharacters.
+      # Quote them there; NixOS keeps its existing raw defaults byte-for-byte.
+      quotePath = p: if systemctlUser then lib.escapeShellArg p else p;
+      envDefault = var: p: "\${${var}:-${quotePath p}}";
     in
     ''
     set -u
@@ -400,8 +407,8 @@ rec {
     systemctl="${systemctl}"
     restartUnits=${lib.escapeShellArg (lib.concatMapStringsSep " " (u: u + ".service") roleUnitNames)}
 
-    imageFile=''${HALOGEN_IMAGE_FILE:-${imageFile}}
-    stateDir=''${HALOGEN_STATE_DIR:-${stateDir}}
+    imageFile=${envDefault "HALOGEN_IMAGE_FILE" imageFile}
+    stateDir=${envDefault "HALOGEN_STATE_DIR" stateDir}
     markerFile="$stateDir/published-image-id"
     pulledFile="$stateDir/pulled-image"
 
