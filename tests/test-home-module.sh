@@ -147,6 +147,10 @@ require(timer["Timer"]["AccuracySec"] == "30s", "timer AccuracySec")
 
 expected_target = "profile=qwen38-flash-next\nrevision=3842e1096091b74d1e62c1651bc6cf88dd6e063b\n"
 image_digest = image_default.partition("@")[2]
+require(
+    re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest) is not None,
+    f"image default must be digest-pinned: {image_default}",
+)
 expected_image = f"image={image_default}\ndigest={image_digest}\n"
 require(enabled["intents"][".config/halogen-flash/target-revision"]["text"] == expected_target, "target intent")
 require(enabled["intents"][".config/halogen-flash/desired-image"]["text"] == expected_image, "image intent")
