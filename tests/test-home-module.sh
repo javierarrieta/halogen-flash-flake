@@ -2,6 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+image_default="$(nix-instantiate --eval --raw --expr \
+  'let options = import ./lib/options.nix; in options.imageDefault')"
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -14,13 +17,14 @@ for scenario in enabled disabled noPull split unversioned whitespace; do
   render "$scenario" > "$work/$scenario.json"
 done
 
-python3 - "$work" <<'PY'
+python3 - "$work" "$image_default" <<'PY'
 import json
 import pathlib
 import re
 import sys
 
 root = pathlib.Path(sys.argv[1])
+image_default = sys.argv[2]
 
 def load(name):
     return json.loads((root / (name + ".json")).read_text())
@@ -142,7 +146,8 @@ require(timer["Timer"]["OnUnitActiveSec"] == "5min", "timer OnUnitActiveSec")
 require(timer["Timer"]["AccuracySec"] == "30s", "timer AccuracySec")
 
 expected_target = "profile=qwen38-flash-next\nrevision=3842e1096091b74d1e62c1651bc6cf88dd6e063b\n"
-expected_image = "image=ghcr.io/peonist-ai/halogen-flash-server:0.23.12@sha256:e5ed3f95d1ce493d781e028fb04af706e2f13f1c2a73291efc854c4c29d0b36f\ndigest=sha256:e5ed3f95d1ce493d781e028fb04af706e2f13f1c2a73291efc854c4c29d0b36f\n"
+image_digest = image_default.partition("@")[2]
+expected_image = f"image={image_default}\ndigest={image_digest}\n"
 require(enabled["intents"][".config/halogen-flash/target-revision"]["text"] == expected_target, "target intent")
 require(enabled["intents"][".config/halogen-flash/desired-image"]["text"] == expected_image, "image intent")
 require(all(item["force"] for item in enabled["intents"].values()), "intent force")
@@ -164,7 +169,10 @@ require(set(halogen_units(no_pull["paths"])) == {"halogen-flash-weights"}, "noPu
 require(not halogen_units(no_pull["timers"]), "noPull timers")
 require(set(no_pull["intents"]) == {".config/halogen-flash/target-revision"}, "noPull intents")
 no_pull_role = halogen_units(no_pull["services"])["halogen-flash"]
-require(any("ghcr.io/peonist-ai/halogen-flash-server:0.23.12@sha256:" in command for command in commands(no_pull_role["Service"]["ExecStart"])), "noPull role image")
+require(
+    any(image_default in command for command in commands(no_pull_role["Service"]["ExecStart"])),
+    "noPull role image",
+)
 
 # Split mode creates both roles and orders only the API after the engine.
 split = load("split")
